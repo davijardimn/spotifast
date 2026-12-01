@@ -38,3 +38,30 @@ mod tests {
         assert!(!from_text("[4294967295:59]line").unwrap().synced);
     }
 }
+
+#[cfg(target_os = "android")]
+mod stream;
+
+#[path = "../../../src/link.rs"]
+pub mod link;
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_me_paolino_spotifast_PlayerActivity_canonicalLink(
+    mut env: JNIEnv,
+    _: JClass,
+    input: JString,
+) -> jstring {
+    let result = env
+        .get_string(&input)
+        .ok()
+        .and_then(|s| link::parse(&String::from(s)));
+    result
+        .and_then(|uri| env.new_string(uri).ok())
+        .map_or(std::ptr::null_mut(), |s| s.into_raw())
+}
+
+#[cfg(target_os = "android")]
+#[path = "../../../src/eq.rs"]
+pub mod eq;
+#[path = "../../../src/limiter.rs"]
+pub mod limiter;

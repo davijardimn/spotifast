@@ -21,10 +21,13 @@ final class SpotifyAccount {
     static final String REDIRECT = "http://127.0.0.1:8989/login";
     private static final String KEY = "spotifast.webapi";
     private final SharedPreferences prefs;
+    static final String PLAYBACK_CLIENT = "65b708073fc0480ea92a077233ca87bd";
+    private final boolean playback;
     private final SecureRandom random = new SecureRandom();
 
-    SpotifyAccount(Context context) {
-        prefs = context.getSharedPreferences("spotify", Context.MODE_PRIVATE);
+    SpotifyAccount(Context context, boolean playback) {
+        this.playback = playback;
+        prefs = context.getSharedPreferences(playback ? "spotify.playback" : "spotify", Context.MODE_PRIVATE);
     }
 
     interface Browser { void open(Uri uri); }
@@ -41,18 +44,20 @@ final class SpotifyAccount {
 
     void login(String id, Browser browser) throws Exception {
         if (!id.matches("[0-9a-fA-F]{32}")) throw new IOException("Client ID inválido");
+        int port = playback ? 8898 : 8989;
+        String redirect = "http://127.0.0.1:" + port + "/login";
         String verifier = nonce(48), state = nonce(24);
         String challenge = encode(MessageDigest.getInstance("SHA-256")
                 .digest(verifier.getBytes(StandardCharsets.US_ASCII)));
         try (ServerSocket server = new ServerSocket()) {
-            server.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 8989));
+            server.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port));
             server.setSoTimeout(1000);
             browser.open(Uri.parse("https://accounts.spotify.com/authorize").buildUpon()
                     .appendQueryParameter("client_id", id).appendQueryParameter("response_type", "code")
-                    .appendQueryParameter("redirect_uri", REDIRECT).appendQueryParameter("state", state)
+                    .appendQueryParameter("redirect_uri", redirect).appendQueryParameter("state", state)
                     .appendQueryParameter("code_challenge_method", "S256")
                     .appendQueryParameter("code_challenge", challenge)
-                    .appendQueryParameter("scope", "user-library-read").build());
+                    .appendQueryParameter("scope", playback ? "streaming" : "user-library-read").build());
             long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(5);
             while (!Thread.currentThread().isInterrupted() && System.nanoTime() < deadline) {
                 try (Socket conn = server.accept()) {
@@ -69,7 +74,7 @@ final class SpotifyAccount {
                     String code = callback.getQueryParameter("code");
                     if (code == null) throw new IOException("Login cancelado");
                     JSONObject token = exchange(new Uri.Builder().appendQueryParameter("grant_type","authorization_code")
-                            .appendQueryParameter("client_id",id).appendQueryParameter("redirect_uri",REDIRECT)
+                            .appendQueryParameter("client_id",id).appendQueryParameter("redirect_uri",redirect)
                             .appendQueryParameter("code",code).appendQueryParameter("code_verifier",verifier));
                     save(id, token);
                     return;
@@ -111,17 +116,10 @@ final class SpotifyAccount {
 
     JSONObject read(Uri uri) throws Exception {
         if (!"https".equals(uri.getScheme()) || !"api.spotify.com".equals(uri.getHost())) throw new IOException("Destino inválido");
-        JSONObject grant = load();
-        if (grant.getLong("expiry") <= System.currentTimeMillis() + 90000) {
-            String refresh = grant.getString("refresh_token"), id = grant.getString("client");
-            grant = exchange(new Uri.Builder().appendQueryParameter("grant_type","refresh_token")
-                    .appendQueryParameter("client_id",id).appendQueryParameter("refresh_token",refresh));
-            if (!grant.has("refresh_token")) grant.put("refresh_token",refresh);
-            save(id, grant);
-        }
+        String token = token();
         HttpsURLConnection http = connection(uri.toString());
         try {
-            http.setRequestProperty("Authorization", "Bearer " + grant.getString("access_token"));
+            http.setRequestProperty("Authorization", "Bearer " + token);
             return response(http);
         } finally { http.disconnect(); }
     }
@@ -132,6 +130,18 @@ final class SpotifyAccount {
         http.setReadTimeout(20000);
         http.setInstanceFollowRedirects(false);
         return http;
+    }
+
+    String token() throws Exception {
+        JSONObject grant = load();
+        if (grant.getLong("expiry") <= System.currentTimeMillis() + 90000) {
+            String refresh = grant.getString("refresh_token"), id = grant.getString("client");
+            grant = exchange(new Uri.Builder().appendQueryParameter("grant_type","refresh_token")
+                    .appendQueryParameter("client_id",id).appendQueryParameter("refresh_token",refresh));
+            if (!grant.has("refresh_token")) grant.put("refresh_token",refresh);
+            save(id, grant);
+        }
+        return grant.getString("access_token");
     }
 
     private static JSONObject exchange(Uri.Builder parameters) throws Exception {

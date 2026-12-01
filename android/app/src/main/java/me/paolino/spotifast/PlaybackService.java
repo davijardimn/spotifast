@@ -9,6 +9,30 @@ import android.os.*;
 
 /** Owns the decoder independently of the visible lyrics view. */
 public final class PlaybackService extends Service {
+    static { System.loadLibrary("spotifast_android"); }
+    static final String STREAM = "me.paolino.spotifast.STREAM";
+    private static native int startStream(String token, String track, String cacheDir);
+    private static native int streamCommand(int command);
+    private boolean streaming;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private int lastState;
+    private final Runnable pollStream = new Runnable() {
+        @Override public void run() {
+            if (!streaming) return;
+            int state = streamCommand(-4);
+            if (state == 4 || state == 5) {
+                finishPlayback();
+                message = state == 4 ? "Faixa concluída" : "Spotify não conseguiu reproduzir a faixa. Verifique a conta, a conexão e a disponibilidade.";
+                return;
+            }
+            if (state != lastState) {
+                lastState = state;
+                message = state == 2 ? "Reproduzindo Spotify" : state == 3 ? "Pausado" : "Conectando ao Spotify…";
+                update(state == 2 ? PlaybackState.STATE_PLAYING : state == 3 ? PlaybackState.STATE_PAUSED : PlaybackState.STATE_BUFFERING);
+            }
+            handler.postDelayed(this, 300);
+        }
+    };
     static final String OPEN = "me.paolino.spotifast.OPEN";
     static final String PLAY = "me.paolino.spotifast.PLAY";
     static final String PAUSE = "me.paolino.spotifast.PAUSE";
@@ -46,7 +70,8 @@ public final class PlaybackService extends Service {
             @Override public void onPause() { pause(false); }
             @Override public void onStop() { finishPlayback(); }
             @Override public void onSeekTo(long position) {
-                if (ready) player.seekTo(Math.max(0, position), MediaPlayer.SEEK_CLOSEST);
+                if (streaming) streamCommand((int)Math.min(Integer.MAX_VALUE, Math.max(0, position)));
+                else if (ready) player.seekTo(Math.max(0, position), MediaPlayer.SEEK_CLOSEST);
             }
         });
         session.setPlaybackToLocal(attributes);
@@ -66,6 +91,20 @@ public final class PlaybackService extends Service {
             startForeground(ID, notification());
             foreground = true;
             open(intent.getData());
+        } else if (STREAM.equals(action)) {
+            startForeground(ID, notification());
+            foreground = true;
+            resetPlayer();
+            session.setActive(true);
+            if (audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED &&
+                    startStream(intent.getStringExtra("token"), intent.getStringExtra("track"), getCacheDir().getAbsolutePath()) == 1) {
+                streaming = true;
+                lastState = 0;
+                pollStream.run();
+            } else {
+                finishPlayback();
+                message = "Não foi possível iniciar a reprodução.";
+            }
         } else if (PLAY.equals(action)) play();
         else if (PAUSE.equals(action)) pause(false);
         else if (STOP.equals(action)) finishPlayback();
@@ -105,13 +144,14 @@ public final class PlaybackService extends Service {
     }
 
     private void play() {
-        if (!ready) return;
+        if (!ready && !streaming) return;
         resume = false;
         if (audio.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
             message = "Áudio indisponível no momento.";
             update(PlaybackState.STATE_PAUSED);
             return;
         }
+        if (streaming) { streamCommand(-2); return; }
         player.start();
         message = "Reproduzindo";
         update(PlaybackState.STATE_PLAYING);
@@ -119,7 +159,8 @@ public final class PlaybackService extends Service {
 
     private void pause(boolean transientLoss) {
         boolean wasPlaying = playing();
-        if (wasPlaying) player.pause();
+        if (streaming) streamCommand(-1);
+        else if (wasPlaying) player.pause();
         resume = transientLoss && (wasPlaying || resume);
         if (!transientLoss) audio.abandonAudioFocusRequest(focus);
         if (ready) {
@@ -151,10 +192,13 @@ public final class PlaybackService extends Service {
         session.setPlaybackState(new PlaybackState.Builder().setActions(PlaybackState.ACTION_PLAY |
                 PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_SEEK_TO |
                 PlaybackState.ACTION_STOP).setState(state, position(), playing() ? 1 : 0).build());
-        if (foreground) getSystemService(NotificationManager.class).notify(ID, notification());
+        if (foreground) startForeground(ID, notification());
     }
 
     private void resetPlayer() {
+        if (streaming) streamCommand(-3);
+        streaming = false;
+        handler.removeCallbacks(pollStream);
         ready = false;
         resume = false;
         if (player != null) player.release();
@@ -172,9 +216,9 @@ public final class PlaybackService extends Service {
         stopSelf();
     }
 
-    boolean ready() { return ready; }
-    boolean playing() { return ready && player.isPlaying(); }
-    int position() { return ready ? player.getCurrentPosition() : 0; }
+    boolean ready() { return ready || streaming; }
+    boolean playing() { return streaming ? streamCommand(-4) == 2 : ready && player.isPlaying(); }
+    int position() { return streaming ? streamCommand(-5) : ready ? player.getCurrentPosition() : 0; }
     String status() { return message; }
     void toggle() { if (playing()) pause(false); else play(); }
 

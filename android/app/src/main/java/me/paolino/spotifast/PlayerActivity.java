@@ -18,6 +18,9 @@ import java.util.concurrent.Executors;
 /** Local track playback with Spotifast's shared timed lyrics parser. */
 public final class PlayerActivity extends Activity {
     static { System.loadLibrary("spotifast_android"); }
+    private static native String presetNames();
+    private static native void setPreset(int index);
+    private static native String canonicalLink(String text);
     private static native String parseLyrics(String text);
     private static final int AUDIO = 1, LYRICS = 2;
     private PlaybackService playback;
@@ -35,10 +38,21 @@ public final class PlayerActivity extends Activity {
     private TextView status, words;
     private Button play;
     private LinearLayout layout;
+    private final LinearLayout[] pages = new LinearLayout[3];
+    private ScrollView scroll;
+    private int currentPage;
+
+    private void showPage(int selected) {
+        currentPage = selected;
+        for (int i = 0; i < pages.length; i++) pages[i].setVisibility(i == selected ? View.VISIBLE : View.GONE);
+        scroll.scrollTo(0, 0);
+    }
+
     private int lyricRequest;
-    private SpotifyAccount account;
+    private SpotifyAccount account, streaming;
     private final ExecutorService network = Executors.newSingleThreadExecutor();
     private TextView results;
+    private LinearLayout tracks;
     private boolean busy;
 
     interface Request { String run() throws Exception; }
@@ -61,6 +75,16 @@ public final class PlayerActivity extends Activity {
         });
     }
 
+    private void playTrack(String track) {
+            request(() -> {
+                String token = streaming.token();
+                Intent open = new Intent(this, PlaybackService.class).setAction(PlaybackService.STREAM)
+                        .putExtra("track", track).putExtra("token", token);
+                startForegroundService(open);
+                return "Faixa enviada ao player";
+            });
+    }
+
     private void browse(String query, boolean library) {
         request(() -> {
             Uri.Builder path = Uri.parse("https://api.spotify.com/v1/" + (library ? "me/tracks" : "search")).buildUpon()
@@ -68,31 +92,53 @@ public final class PlayerActivity extends Activity {
             if (!library) path.appendQueryParameter("type", "track").appendQueryParameter("q", query);
             JSONObject response = account.read(path.build());
             JSONArray items = (library ? response : response.getJSONObject("tracks")).getJSONArray("items");
-            StringBuilder names = new StringBuilder();
-            for (int i = 0; i < items.length(); i++) {
-                JSONObject item = items.optJSONObject(i);
-                if (library && item != null) item = item.optJSONObject("track");
-                if (item != null) names.append(item.optString("name")).append("\n");
-            }
-            return names.length() == 0 ? "Nenhuma faixa encontrada." : names.toString().trim();
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                tracks.removeAllViews();
+                for (int i = 0; i < items.length(); i++) {
+                    JSONObject item = items.optJSONObject(i);
+                    if (library && item != null) item = item.optJSONObject("track");
+                    if (item == null) continue;
+                    String uri = item.optString("uri");
+                    Button row = new Button(this);
+                    JSONArray artists = item.optJSONArray("artists");
+                    String artist = artists != null && artists.optJSONObject(0) != null ?
+                            artists.optJSONObject(0).optString("name") : "";
+                    row.setText(item.optString("name") + " · " + artist);
+                    row.setAllCaps(false);
+                    row.setOnClickListener(v -> playTrack(uri));
+                    tracks.addView(row);
+                }
+            });
+            return items.length() == 0 ? "Nenhuma faixa encontrada." : "";
         });
     }
 
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        ScrollView scroll = new ScrollView(this);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        scroll = new ScrollView(this);
         layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
         int margin = Math.round(20 * getResources().getDisplayMetrics().density);
         layout.setPadding(margin, margin, margin, margin);
-        scroll.setOnApplyWindowInsetsListener((v, i) -> {
+        root.setOnApplyWindowInsetsListener((v, i) -> {
             v.setPadding(i.getSystemWindowInsetLeft(), i.getSystemWindowInsetTop(),
                     i.getSystemWindowInsetRight(), i.getSystemWindowInsetBottom());
             return i;
         });
         scroll.addView(layout);
-        setContentView(scroll);
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        LinearLayout container = layout;
+        for (int i = 0; i < pages.length; i++) {
+            pages[i] = new LinearLayout(this);
+            pages[i].setOrientation(LinearLayout.VERTICAL);
+            container.addView(pages[i]);
+        }
+        layout = pages[0];
+        setContentView(root);
         label("Spotifast", 32).setTextColor(0xff55df94);
         status = label("Escolha uma faixa no dispositivo.", 16);
         button("Abrir áudio", v -> pick(AUDIO));
@@ -100,8 +146,20 @@ public final class PlayerActivity extends Activity {
         play.setEnabled(false);
         button("Abrir letra (.lrc ou .txt)", v -> pick(LYRICS));
         words = label("", 24);
-        account = new SpotifyAccount(this);
-        label("Spotify", 24);
+        String[] presets = presetNames().split("\n");
+        int saved = getPreferences(MODE_PRIVATE).getInt("preset", 0);
+        setPreset(saved);
+        button("Equalizador Spotify", v -> new android.app.AlertDialog.Builder(this)
+                .setTitle("Equalizador").setSingleChoiceItems(presets, getPreferences(MODE_PRIVATE).getInt("preset", 0),
+                        (dialog, index) -> {
+                            setPreset(index);
+                            getPreferences(MODE_PRIVATE).edit().putInt("preset", index).apply();
+                            dialog.dismiss();
+                        }).show());
+        account = new SpotifyAccount(this, false);
+        streaming = new SpotifyAccount(this, true);
+        layout = pages[2];
+        label("Conta Spotify", 24);
         EditText client = new EditText(this);
         client.setSingleLine();
         client.setHint("Client ID do seu app Spotify");
@@ -114,17 +172,61 @@ public final class PlayerActivity extends Activity {
                 return "Sessão iniciada";
             });
         });
+        button("Autorizar reprodução Spotify", v -> request(() -> {
+            streaming.login(SpotifyAccount.PLAYBACK_CLIENT, uri -> startActivity(new Intent(Intent.ACTION_VIEW, uri)));
+            return "Reprodução autorizada";
+        }));
+        layout = pages[1];
+        label("Biblioteca e pesquisa", 24);
+        EditText address = new EditText(this);
+        address.setSingleLine();
+        address.setHint("Link ou URI de uma faixa Spotify");
+        layout.addView(address);
+        button("Reproduzir faixa Spotify", v -> {
+            String track = canonicalLink(address.getText().toString());
+            if (track == null || !track.startsWith("spotify:track:")) {
+                results.setText("Escolha um link de faixa Spotify.");
+                return;
+            }
+            playTrack(track);
+        });
         EditText query = new EditText(this);
         query.setHint("Nome da faixa");
         query.setSingleLine();
         layout.addView(query);
         button("Pesquisar faixas", v -> browse(query.getText().toString(), false));
         button("Faixas curtidas", v -> browse("", true));
+        layout = pages[2];
         button("Sair do Spotify", v -> request(() -> {
+            startService(new Intent(this, PlaybackService.class).setAction(PlaybackService.STOP));
+            streaming.logout();
             account.logout();
             return "Sessão encerrada";
         }));
+        layout = container;
         results = label("", 16);
+        layout = pages[1];
+        tracks = new LinearLayout(this);
+        tracks.setOrientation(LinearLayout.VERTICAL);
+        layout.addView(tracks);
+        LinearLayout tabs = new LinearLayout(this);
+        String[] labels = {"Player", "Explorar", "Conta"};
+        for (int i = 0; i < labels.length; i++) {
+            int index = i;
+            Button tab = new Button(this);
+            tab.setText(labels[i]);
+            tab.setAllCaps(false);
+            tab.setOnClickListener(v -> showPage(index));
+            tabs.addView(tab, new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        root.addView(tabs);
+        showPage(state == null ? 0 : state.getInt("page", 0));
+
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putInt("page", currentPage);
     }
 
     private TextView label(String text, int size) {
