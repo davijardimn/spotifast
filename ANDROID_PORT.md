@@ -20,3 +20,7 @@ O desktop também inclui episódios e programas, rádios, recomendações, lanç
 ## Continuação
 
 A prioridade de validação é autorizar reprodução na aba Conta e abrir uma faixa disponível na aba Explorar. Registrar apenas o resultado e o estágio de falha. Em seguida, verificar os eventos de Spirc ao carregar outra faixa, adicionar à fila e perder conexão. Implementar reconexão e a visualização da fila segundo docs/_reference/queue.md. As verificações executadas constam em ANDROID_TESTING.md.
+
+## M2 — interface Android (implementação, validação pendente)
+
+Interface nativa em Java Views, sem WebView ou dependências de UI adicionais. Início com histórico recente e playlists, pesquisa por tipo, biblioteca de faixas/álbuns/playlists, detalhes, imagens fornecidas pela API, miniplayer e player expandido com transporte. A tela de conta mantém PKCE separado para catálogo e reprodução; é necessário Client ID autorizado e Premium para streaming. Permissões adicionais exigem nova autorização. A disponibilidade de endpoints depende do modo da aplicação Spotify, incluindo acesso a itens de playlists. As listas são limitadas à primeira página. Não há dados fictícios. Reprodução local e letras importadas permanecem nas preferências. As integrações Rust/JNI foram mantidas. A compilação e os testes devem ser confirmados pelo workflow Android ARM64; login e streaming em dispositivo físico permanecem sem validação. A aparência usa a marca verde/escura do original em uma navegação mobile própria.

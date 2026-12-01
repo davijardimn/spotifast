@@ -57,7 +57,7 @@ final class SpotifyAccount {
                     .appendQueryParameter("redirect_uri", redirect).appendQueryParameter("state", state)
                     .appendQueryParameter("code_challenge_method", "S256")
                     .appendQueryParameter("code_challenge", challenge)
-                    .appendQueryParameter("scope", playback ? "streaming" : "user-library-read").build());
+                    .appendQueryParameter("scope", playback ? "streaming" : "user-library-read playlist-read-private playlist-read-collaborative user-read-recently-played").build());
             long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(5);
             while (!Thread.currentThread().isInterrupted() && System.nanoTime() < deadline) {
                 try (Socket conn = server.accept()) {
@@ -111,6 +111,8 @@ final class SpotifyAccount {
         cipher.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, Base64.decode(parts[0], Base64.URL_SAFE)));
         return new JSONObject(new String(cipher.doFinal(Base64.decode(parts[1], Base64.URL_SAFE)), StandardCharsets.UTF_8));
     }
+
+    boolean hasGrant() { return !prefs.getString("grant", "").isEmpty(); }
 
     void logout() { prefs.edit().remove("grant").apply(); }
 

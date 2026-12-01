@@ -259,6 +259,12 @@ public final class PlaybackService extends Service {
         stopSelf();
     }
 
+    String metadata() { return currentMetadata; }
+    int duration() { if (streaming) { try { return new org.json.JSONObject(currentMetadata).optInt("duration"); } catch (org.json.JSONException e) { return 0; } } return ready && player != null ? player.getDuration() : 0; }
+    void seek(int ms) { if (streaming) streamCommand(Math.max(0, ms)); else if (ready && player != null) player.seekTo(Math.max(0, ms), MediaPlayer.SEEK_CLOSEST); }
+    void next() { if (streaming) streamCommand(-6); }
+    void previous() { if (streaming) streamCommand(-7); }
+
     boolean ready() { return ready || streaming; }
     boolean playing() { return streaming ? streamCommand(-4) == 2 : ready && player.isPlaying(); }
     int position() { return streaming ? streamCommand(-5) : ready ? player.getCurrentPosition() : 0; }
