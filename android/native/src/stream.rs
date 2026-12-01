@@ -240,7 +240,17 @@ pub extern "system" fn Java_me_paolino_spotifast_PlaybackService_startStream(
                         }
                         Some(PlayerEvent::PositionChanged { position_ms, .. } | PlayerEvent::Seeked { position_ms, .. }) => position.store(position_ms, Ordering::Release),
                         Some(PlayerEvent::TrackChanged { audio_item }) => {
-                            *metadata.lock().unwrap() = serde_json::json!({"name":audio_item.name,"uri":audio_item.uri,"duration":audio_item.duration_ms}).to_string();
+                            let artist = match &audio_item.unique_fields {
+                                librespot_metadata::audio::UniqueFields::Track { artists, .. } =>
+                                    artists.0.iter().map(|artist| artist.name.as_str()).collect::<Vec<_>>().join(", "),
+                                _ => String::new(),
+                            };
+                            let cover = audio_item.covers.iter().find(|image| image.width <= 640)
+                                .or_else(|| audio_item.covers.first()).map(|image| image.url.as_str());
+                            *metadata.lock().unwrap() = serde_json::json!({
+                                "name": audio_item.name, "uri": audio_item.uri, "duration": audio_item.duration_ms,
+                                "artist": artist, "cover": cover,
+                            }).to_string();
                         }
                         Some(PlayerEvent::Stopped { .. }) => {state.store(ENDED, Ordering::Release); break;}
                         None | Some(PlayerEvent::Unavailable { .. } | PlayerEvent::AudioKeyUnavailable { .. }) => {state.store(FAILED, Ordering::Release); break;}

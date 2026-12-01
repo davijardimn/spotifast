@@ -4,6 +4,9 @@ import android.content.*;
 import android.os.*;
 import android.provider.MediaStore;
 import android.net.Uri;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.TextView;
 import androidx.test.core.app.ActivityScenario;
 import androidx.test.core.app.ApplicationProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
@@ -35,6 +38,43 @@ public class PlaybackTest {
             out.write(wav.array());
         }
         return uri;
+    }
+
+    private static View find(View root, String caption, boolean description) {
+        if (!root.isShown()) return null;
+        CharSequence value = description ? root.getContentDescription()
+                : root instanceof TextView ? ((TextView) root).getText() : null;
+        if (caption.contentEquals(value == null ? "" : value)) return root;
+        if (root instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) root;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View result = find(group.getChildAt(i), caption, description);
+                if (result != null) return result;
+            }
+        }
+        return null;
+    }
+
+    @Test public void welcomeNavigationAndLocalSettingsAreReachable() {
+        try (ActivityScenario<PlayerActivity> activity = ActivityScenario.launch(PlayerActivity.class)) {
+            activity.onActivity(a -> {
+                View root = a.findViewById(android.R.id.content);
+                assertNotNull(find(root, "Conectar Spotify", false));
+                assertNull(find(root, "Abrir áudio", false));
+                View search = find(root, "Buscar", true);
+                assertNotNull(search);
+                assertTrue(search.performClick());
+                assertNotNull(find(root, "Descubra música", false));
+                View library = find(root, "Biblioteca", true);
+                assertNotNull(library);
+                assertTrue(library.performClick());
+                assertNotNull(find(root, "Sua coleção", false));
+                View settings = find(root, "Configurações", true);
+                assertNotNull(settings);
+                assertTrue(settings.performClick());
+                assertNotNull(find(root, "Abrir áudio", false));
+            });
+        }
     }
 
     @Test public void serviceDecodesDocumentAndSurvivesActivityClosure() throws Exception {

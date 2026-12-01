@@ -16,6 +16,10 @@ public final class PlaybackService extends Service {
     private static native String streamMetadata();
     private String currentMetadata = "";
     private String currentTitle = "";
+    private String currentArtist = "";
+    private String currentCover = "";
+    private int currentDuration;
+    private long trackRevision;
     private String lastRecorded = "";
     private static native int streamCommand(int command);
     private boolean streaming;
@@ -36,8 +40,14 @@ public final class PlaybackService extends Service {
                     org.json.JSONObject item = new org.json.JSONObject(metadata);
                     currentMetadata = metadata;
                     currentTitle = item.getString("name");
+                    currentArtist = item.optString("artist");
+                    currentCover = item.optString("cover");
+                    currentDuration = item.optInt("duration");
+                    trackRevision++;
                     session.setMetadata(new MediaMetadata.Builder()
                             .putString(MediaMetadata.METADATA_KEY_TITLE, currentTitle)
+                            .putString(MediaMetadata.METADATA_KEY_ARTIST, currentArtist)
+                            .putString(MediaMetadata.METADATA_KEY_ART_URI, currentCover)
                             .putLong(MediaMetadata.METADATA_KEY_DURATION, item.getLong("duration")).build());
                     if (state == 2 && !metadata.equals(lastRecorded)) {
                         SharedPreferences prefs = getSharedPreferences("history", MODE_PRIVATE);
@@ -96,8 +106,7 @@ public final class PlaybackService extends Service {
             @Override public void onSkipToNext() { if (streaming) streamCommand(-6); }
             @Override public void onSkipToPrevious() { if (streaming) streamCommand(-7); }
             @Override public void onSeekTo(long position) {
-                if (streaming) streamCommand((int)Math.min(Integer.MAX_VALUE, Math.max(0, position)));
-                else if (ready) player.seekTo(Math.max(0, position), MediaPlayer.SEEK_CLOSEST);
+                seek((int)Math.min(Integer.MAX_VALUE, Math.max(0, position)));
             }
         });
         session.setPlaybackToLocal(attributes);
@@ -159,7 +168,12 @@ public final class PlaybackService extends Service {
         try {
             player.setAudioAttributes(attributes);
             player.setOnPreparedListener(p -> {
-                if (p == player) { ready = true; play(); }
+                if (p == player) {
+                    currentDuration = p.getDuration();
+                    trackRevision++;
+                    ready = true;
+                    play();
+                }
             });
             player.setOnCompletionListener(p -> {
                 finishPlayback();
@@ -170,6 +184,10 @@ public final class PlaybackService extends Service {
                 message = "Falha ao reproduzir o áudio.";
                 return true;
             });
+            try (android.database.Cursor cursor = getContentResolver().query(uri,
+                    new String[]{android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                if (cursor != null && cursor.moveToFirst()) currentTitle = cursor.getString(0);
+            } catch (RuntimeException ignored) { }
             try (android.content.res.AssetFileDescriptor fd =
                          getContentResolver().openAssetFileDescriptor(uri, "r")) {
                 if (fd == null) throw new java.io.IOException();
@@ -238,6 +256,10 @@ public final class PlaybackService extends Service {
         if (streaming) streamCommand(-3);
         streaming = false;
         currentTitle = "";
+        currentArtist = "";
+        currentCover = "";
+        currentDuration = 0;
+        trackRevision++;
         currentMetadata = "";
         lastRecorded = "";
         session.setMetadata(null);
@@ -259,16 +281,26 @@ public final class PlaybackService extends Service {
         stopSelf();
     }
 
-    String metadata() { return currentMetadata; }
-    int duration() { if (streaming) { try { return new org.json.JSONObject(currentMetadata).optInt("duration"); } catch (org.json.JSONException e) { return 0; } } return ready && player != null ? player.getDuration() : 0; }
-    void seek(int ms) { if (streaming) streamCommand(Math.max(0, ms)); else if (ready && player != null) player.seekTo(Math.max(0, ms), MediaPlayer.SEEK_CLOSEST); }
-    void next() { if (streaming) streamCommand(-6); }
-    void previous() { if (streaming) streamCommand(-7); }
+    long trackRevision() { return trackRevision; }
+    boolean active() { return foreground; }
+    boolean canSkip() { return streaming; }
+    String title() { return currentTitle; }
+    String artist() { return currentArtist; }
+    String cover() { return currentCover; }
+    int duration() { return currentDuration; }
+
+    void seek(int position) {
+        if (streaming) streamCommand(Math.max(0, position));
+        else if (ready) player.seekTo(Math.max(0, position), MediaPlayer.SEEK_CLOSEST);
+    }
+
+    void skip(boolean next) { if (streaming) streamCommand(next ? -6 : -7); }
 
     boolean ready() { return ready || streaming; }
     boolean playing() { return streaming ? streamCommand(-4) == 2 : ready && player.isPlaying(); }
     int position() { return streaming ? streamCommand(-5) : ready ? player.getCurrentPosition() : 0; }
     String status() { return currentTitle.isEmpty() ? message : currentTitle + " · " + message; }
+    String message() { return message; }
     void toggle() { if (playing()) pause(false); else play(); }
 
     @Override public void onDestroy() {

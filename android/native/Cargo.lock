@@ -2253,6 +2253,7 @@ dependencies = [
  "jni",
  "librespot-connect",
  "librespot-core",
+ "librespot-metadata",
  "librespot-playback",
  "ndk",
  "percent-encoding",

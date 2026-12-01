@@ -57,7 +57,7 @@ final class SpotifyAccount {
                     .appendQueryParameter("redirect_uri", redirect).appendQueryParameter("state", state)
                     .appendQueryParameter("code_challenge_method", "S256")
                     .appendQueryParameter("code_challenge", challenge)
-                    .appendQueryParameter("scope", playback ? "streaming" : "user-library-read playlist-read-private playlist-read-collaborative user-read-recently-played").build());
+                    .appendQueryParameter("scope", playback ? "streaming" : "user-library-read playlist-read-private playlist-read-collaborative user-read-recently-played user-read-private").build());
             long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(5);
             while (!Thread.currentThread().isInterrupted() && System.nanoTime() < deadline) {
                 try (Socket conn = server.accept()) {
@@ -84,7 +84,7 @@ final class SpotifyAccount {
         throw new IOException("Tempo de login esgotado");
     }
 
-    private SecretKey key() throws Exception {
+    private synchronized SecretKey key() throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
         if (store.containsAlias(KEY)) return (SecretKey) store.getKey(KEY, null);
@@ -112,9 +112,11 @@ final class SpotifyAccount {
         return new JSONObject(new String(cipher.doFinal(Base64.decode(parts[1], Base64.URL_SAFE)), StandardCharsets.UTF_8));
     }
 
-    boolean hasGrant() { return !prefs.getString("grant", "").isEmpty(); }
+    boolean connected() { return prefs.contains("grant"); }
 
-    void logout() { prefs.edit().remove("grant").apply(); }
+    String clientId() throws Exception { return load().getString("client"); }
+
+    synchronized void logout() { prefs.edit().remove("grant").apply(); }
 
     JSONObject read(Uri uri) throws Exception {
         if (!"https".equals(uri.getScheme()) || !"api.spotify.com".equals(uri.getHost())) throw new IOException("Destino inválido");
@@ -134,7 +136,7 @@ final class SpotifyAccount {
         return http;
     }
 
-    String token() throws Exception {
+    synchronized String token() throws Exception {
         JSONObject grant = load();
         if (grant.getLong("expiry") <= System.currentTimeMillis() + 90000) {
             String refresh = grant.getString("refresh_token"), id = grant.getString("client");
@@ -159,9 +161,18 @@ final class SpotifyAccount {
         } finally { http.disconnect(); }
     }
 
+    static final class ApiError extends IOException {
+        final int status;
+
+        ApiError(int status) {
+            super("Spotify respondeu HTTP " + status);
+            this.status = status;
+        }
+    }
+
     private static JSONObject response(HttpsURLConnection http) throws Exception {
         int status = http.getResponseCode();
-        if (status != 200) throw new IOException("Spotify respondeu HTTP " + status);
+        if (status != 200) throw new ApiError(status);
         try (InputStream in = http.getInputStream()) {
             ByteArrayOutputStream data = new ByteArrayOutputStream();
             byte[] block = new byte[8192];

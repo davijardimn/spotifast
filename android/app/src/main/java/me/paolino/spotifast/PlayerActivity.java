@@ -1,354 +1,791 @@
 package me.paolino.spotifast;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.*;
-import android.os.IBinder;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
-import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
-import android.view.View;
+import android.os.*;
+import android.text.TextUtils;
+import android.view.*;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.*;
 import org.json.*;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.Locale;
+import java.util.concurrent.*;
 
-/** Local track playback with Spotifast's shared timed lyrics parser. */
+/** Presents the Spotify catalog and the bound Android playback session. */
 public final class PlayerActivity extends Activity {
     static { System.loadLibrary("spotifast_android"); }
     private static native String presetNames();
     private static native void setPreset(int index);
     static native String canonicalLink(String text);
     static native String parseLyrics(String text);
-    private static final int AUDIO = 1, LYRICS = 2;
-    private PlaybackService playback;
-    private boolean bound;
-    private final ServiceConnection connection = new ServiceConnection() {
-        public void onServiceConnected(ComponentName name, IBinder binder) {
-            playback = ((PlaybackService.LocalBinder) binder).service();
-        }
-        public void onServiceDisconnected(ComponentName name) { playback = null; }
-    };
-    private JSONArray lines;
-    private int activeLine = -1, lyricRequest;
-    private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService files = Executors.newSingleThreadExecutor();
-    private final ExecutorService network = Executors.newSingleThreadExecutor();
-    private final ExecutorService images = Executors.newFixedThreadPool(3);
-    private final android.util.LruCache<String,android.graphics.Bitmap> artwork = new android.util.LruCache<String,android.graphics.Bitmap>(16 * 1024 * 1024) {
-        @Override protected int sizeOf(String k, android.graphics.Bitmap b) { return b.getByteCount(); }
-    };
-    private static final int BG=0xff121715, SURFACE=0xff202824, TEXT=0xfff4f7f5, MUTED=0xffa8b7af, GREEN=0xff55df94;
-    private TextView status, words, miniTitle, miniSub, nowTitle, nowSub, elapsed, total;
-    private Button play, miniPlay, nowPlay;
-    private ImageView miniArt, nowArt;
-    private SeekBar seek;
-    private LinearLayout layout, mini, tabs, homeItems, searchItems, libraryItems, detailItems;
-    private TextView homeStatus, searchStatus, libraryStatus, accountStatus, detailStatus, detailTitle;
-    private final LinearLayout[] pages = new LinearLayout[6];
-    private final TextView[] nav = new TextView[4];
-    private ScrollView scroll;
-    private int currentPage, lastPage, searchGeneration;
-    private boolean busy, seeking, homeLoaded, libraryLoaded;
-    private SpotifyAccount account, streaming;
-    private EditText client;
-    private JSONObject selectedTrack;
-    private String lastUri = "", lastArt = "";
-    private static final int HOME=0, SEARCH=1, LIBRARY=2, ACCOUNT=3, NOW=4, DETAIL=5;
 
-    interface Request { String run() throws Exception; }
-    private int dp(float n) { return Math.round(n * getResources().getDisplayMetrics().density); }
-    private LinearLayout column() { LinearLayout v=new LinearLayout(this); v.setOrientation(LinearLayout.VERTICAL); return v; }
-    private LinearLayout row() { LinearLayout v=new LinearLayout(this); v.setGravity(android.view.Gravity.CENTER_VERTICAL); return v; }
-    private android.graphics.drawable.GradientDrawable shape(int color,int radius) {
-        android.graphics.drawable.GradientDrawable d=new android.graphics.drawable.GradientDrawable();
-        d.setColor(color); d.setCornerRadius(dp(radius)); return d;
-    }
-    private void pad(View v,int x,int y) { v.setPadding(dp(x),dp(y),dp(x),dp(y)); }
-    private TextView text(String value,int size,int color,boolean bold) {
-        TextView t=new TextView(this); t.setText(value); t.setTextSize(size); t.setTextColor(color);
-        t.setTypeface(android.graphics.Typeface.create("sans-serif",bold?android.graphics.Typeface.BOLD:android.graphics.Typeface.NORMAL));
-        return t;
-    }
-    private TextView addText(LinearLayout parent,String value,int size,int color,boolean bold) {
-        TextView t=text(value,size,color,bold); parent.addView(t,new LinearLayout.LayoutParams(-1,-2)); return t;
-    }
-    private void gap(LinearLayout parent,int n) { parent.addView(new View(this),new LinearLayout.LayoutParams(1,dp(n))); }
-    private Button action(LinearLayout parent,String value,boolean primary,View.OnClickListener listener) {
-        Button b=new Button(this); b.setAllCaps(false); b.setText(value); b.setTextSize(15);
-        b.setTextColor(primary?BG:TEXT); b.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        b.setBackground(shape(primary?GREEN:SURFACE,24)); b.setMinHeight(dp(48)); pad(b,16,8);
-        b.setOnClickListener(listener);
-        LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2); p.topMargin=dp(8); parent.addView(b,p); return b;
-    }
-    private EditText field(LinearLayout parent,String hint) {
-        EditText e=new EditText(this); e.setSingleLine(); e.setTextColor(TEXT); e.setHintTextColor(MUTED);
-        e.setTextSize(16); e.setHint(hint); e.setBackground(shape(SURFACE,12)); pad(e,16,12);
-        parent.addView(e,new LinearLayout.LayoutParams(-1,dp(52))); return e;
-    }
-    private ImageView picture(int size) {
-        ImageView i=new ImageView(this); i.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        i.setBackground(shape(SURFACE,8)); i.setLayoutParams(new LinearLayout.LayoutParams(dp(size),dp(size))); return i;
-    }
-    private String imageUrl(JSONObject item) {
-        if(item==null) return "";
-        JSONObject album=item.optJSONObject("album");
-        JSONArray arr=(album==null?item:album).optJSONArray("images");
-        if(arr==null||arr.length()==0) return "";
-        JSONObject img=arr.optJSONObject(Math.min(arr.length()-1,1));
-        return img==null?"":img.optString("url");
-    }
-    private void image(ImageView view,String url) {
-        view.setTag(url); view.setImageDrawable(null);
-        if(url==null||!url.startsWith("https://")) return;
-        android.graphics.Bitmap hit=artwork.get(url);
-        if(hit!=null){view.setImageBitmap(hit);return;}
-        if(images.isShutdown()) return;
-        images.execute(()->{
-            java.net.HttpURLConnection conn=null;
-            try {
-                conn=(java.net.HttpURLConnection)new java.net.URL(url).openConnection();
-                conn.setConnectTimeout(8000); conn.setReadTimeout(10000);
-                conn.setInstanceFollowRedirects(false);
-                if(conn.getResponseCode()!=200) return;
-                try(InputStream in=conn.getInputStream()){
-                    ByteArrayOutputStream out=new ByteArrayOutputStream(); byte[] buf=new byte[8192]; int n;
-                    while((n=in.read(buf))!=-1){if(out.size()+n>4*1024*1024)return;out.write(buf,0,n);}
-                    byte[] data=out.toByteArray();
-                    android.graphics.BitmapFactory.Options o=new android.graphics.BitmapFactory.Options();
-                    o.inJustDecodeBounds=true; android.graphics.BitmapFactory.decodeByteArray(data,0,data.length,o);
-                    o.inSampleSize=1; while(Math.max(o.outWidth,o.outHeight)/o.inSampleSize>768)o.inSampleSize*=2;
-                    o.inJustDecodeBounds=false;
-                    android.graphics.Bitmap bitmap=android.graphics.BitmapFactory.decodeByteArray(data,0,data.length,o);
-                    if(bitmap!=null){artwork.put(url,bitmap);runOnUiThread(()->{if(!isDestroyed()&&url.equals(view.getTag()))view.setImageBitmap(bitmap);});}
-                }
-            }catch(Exception ignored){}finally{if(conn!=null)conn.disconnect();}
-        });
-    }
-    private String subtitle(JSONObject item) {
-        if(item==null)return "";
-        JSONArray ar=item.optJSONArray("artists");
-        if(ar!=null){StringBuilder b=new StringBuilder();for(int i=0;i<ar.length();i++){JSONObject x=ar.optJSONObject(i);if(x!=null){if(b.length()>0)b.append(", ");b.append(x.optString("name"));}}return b.toString();}
-        JSONObject owner=item.optJSONObject("owner");
-        if(owner!=null)return owner.optString("display_name",owner.optString("id"));
-        return item.optString("type","").equals("artist")?"Artista":"";
-    }
-    private void external(JSONObject item) {
-        JSONObject urls=item.optJSONObject("external_urls"); String url=urls==null?"":urls.optString("spotify");
-        if(url.isEmpty()){String uri=item.optString("uri");String[] p=uri.split(":");if(p.length==3)url="https://open.spotify.com/"+p[1]+"/"+p[2];}
-        if(url.startsWith("https://open.spotify.com/"))try{startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(url)));}catch(ActivityNotFoundException ignored){}
-    }
-    private void message(String value) { Toast.makeText(this,value,Toast.LENGTH_LONG).show(); }
-    private void request(TextView target,Request job) {
-        if(busy){message("Aguarde a solicitação atual.");return;}
-        busy=true; target.setText("Carregando…");
-        network.execute(()->{
-            String result;
-            try{result=job.run();}catch(Exception e){result=e instanceof IOException?e.getMessage():"Não foi possível concluir a solicitação.";}
-            final String value=result;
-            runOnUiThread(()->{busy=false;if(!isDestroyed())target.setText(value==null?"":value);});
-        });
-    }
-    private JSONObject get(String path) throws Exception {
-        return account.read(Uri.parse("https://api.spotify.com/v1/"+path));
-    }
-    private void playTrack(JSONObject item) {
-        if(!streaming.hasGrant()){message("Autorize a reprodução na aba Conta (Spotify Premium).");showPage(ACCOUNT);return;}
-        String uri=item.optString("uri");
-        if(uri.isEmpty()){message("Faixa indisponível.");return;}
-        selectedTrack=item; updateArtwork(item);
-        request(currentPage==SEARCH?searchStatus:currentPage==LIBRARY?libraryStatus:currentPage==DETAIL?detailStatus:homeStatus,()->{
-            String token=streaming.token();
-            Intent open=new Intent(this,PlaybackService.class).setAction(PlaybackService.STREAM).putExtra("track",uri).putExtra("token",token);
-            runOnUiThread(()->{if(!isDestroyed())startForegroundService(open);});
-            return "";
-        });
-    }
-    private void updateArtwork(JSONObject item) {
-        String url=imageUrl(item);
-        if(!url.equals(lastArt)){lastArt=url;image(miniArt,url);image(nowArt,url);}
-    }
-    private void renderItems(LinearLayout parent,JSONArray items,String unwrap) {
-        for(int i=0;i<items.length();i++){
-            JSONObject item=items.optJSONObject(i);
-            if(item==null)continue;
-            if(!unwrap.isEmpty()){
-                JSONObject nested=item.optJSONObject(unwrap);
-                if(nested==null&&unwrap.equals("item"))nested=item.optJSONObject("track");
-                item=nested;
-            }
-            if(item==null||item.optString("name").isEmpty())continue;
-            final JSONObject model=item;
-            LinearLayout r=row();pad(r,0,8);
-            ImageView cover=picture(56);r.addView(cover);image(cover,imageUrl(item));
-            LinearLayout meta=column();pad(meta,12,0);
-            TextView name=addText(meta,item.optString("name"),16,TEXT,true);name.setMaxLines(2);
-            String sub=subtitle(item);if(!sub.isEmpty()){TextView small=addText(meta,sub,13,MUTED,false);small.setMaxLines(2);}
-            r.addView(meta,new LinearLayout.LayoutParams(0,-2,1));
-            TextView more=text("↗",20,MUTED,false);more.setGravity(android.view.Gravity.CENTER);more.setContentDescription("Abrir no Spotify");
-            more.setOnClickListener(v->external(model));r.addView(more,new LinearLayout.LayoutParams(dp(48),dp(48)));
-            r.setOnClickListener(v->openItem(model));
-            r.setOnLongClickListener(v->{if(model.optString("uri").startsWith("spotify:track:"))message(playback!=null&&playback.enqueue(model.optString("uri"))?"Enviada à fila":"Inicie a reprodução primeiro.");else external(model);return true;});
-            parent.addView(r,new LinearLayout.LayoutParams(-1,-2));
+    private static final int BG = 0xff101214, PANEL = 0xff191d20, CARD = 0xff22272c,
+            INK = 0xfff5f6f7, MUTED = 0xffadb6bf, GREEN = 0xff5ee7a0, DARK = 0xff0c2117;
+    private static final int AUDIO = 1, LYRICS = 2, SETTINGS = 3, NOW_PLAYING = 4, DETAIL = 5;
+    private static final String[] TAB_LABELS = {"Início", "Buscar", "Biblioteca"};
+    private static final String[] TAB_ICONS = {"home", "search", "library"};
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService network = Executors.newFixedThreadPool(3);
+    private final ExecutorService actions = Executors.newSingleThreadExecutor();
+    private final CoverArt artwork = new CoverArt();
+    private final LinearLayout[] pages = new LinearLayout[3];
+    private final LinearLayout[] tabs = new LinearLayout[3];
+    private final boolean[] populated = new boolean[3];
+    private final int[] scrollPositions = new int[3];
+    private LinearLayout root, header, bottom, mini;
+    private ScrollView scroll;
+    private TextView miniTitle, miniSubtitle, banner;
+    private ImageButton miniPlay, bigPlay, previous, next;
+    private ImageView miniArt, bigArt;
+    private TextView bigTitle, bigArtist, elapsed, total, words;
+    private SeekBar progress;
+    private boolean seeking;
+    private int screen, tab, libraryFilter, searchFilter;
+    private String query = "";
+    private Catalog.Item detailItem;
+    private boolean busy, bound, visible;
+    private PlaybackService playback;
+    private SpotifyAccount account, streaming;
+    private JSONArray lyrics;
+    private String plainLyrics = "";
+    private int lyricRequest;
+    private long shownRevision = -1;
+    private String lastStatus = "";
+    private Boolean previousPlaying;
+    private boolean authPending;
+    private String authorizedTrack;
+
+    private final ServiceConnection connection = new ServiceConnection() {
+        @Override public void onServiceConnected(ComponentName name, IBinder binder) {
+            playback = ((PlaybackService.LocalBinder) binder).service();
+            shownRevision = -1;
+            previousPlaying = null;
+            refreshPlayer();
         }
-    }
-    private void openItem(JSONObject item) {
-        String type=item.optString("type"),uri=item.optString("uri");
-        if(type.equals("track")||uri.startsWith("spotify:track:")){playTrack(item);return;}
-        String id=item.optString("id");
-        if(!id.matches("[A-Za-z0-9]+")){external(item);return;}
-        lastPage=currentPage;detailTitle.setText(item.optString("name"));detailItems.removeAllViews();
-        detailStatus.setText("");showPage(DETAIL);
-        String path;
-        if(type.equals("album"))path="albums/"+id+"/tracks?limit=20";
-        else if(type.equals("playlist"))path="playlists/"+id+"/items?limit=20";
-        else if(type.equals("artist"))path="artists/"+id+"/albums?limit=20";
-        else{external(item);return;}
-        request(detailStatus,()->{
-            JSONArray list=get(path).optJSONArray("items");
-            if(list==null)throw new IOException("Conteúdo indisponível.");
-            runOnUiThread(()->{if(!isDestroyed()){detailItems.removeAllViews();renderItems(detailItems,list,type.equals("playlist")?"item":"");}});
-            return list.length()==0?"Nenhum item disponível.":"";
-        });
-    }
-    private void section(LinearLayout parent,String title,JSONArray data,String unwrap) {
-        if(data==null||data.length()==0)return;
-        gap(parent,20);addText(parent,title,22,TEXT,true);renderItems(parent,data,unwrap);
-    }
-    private void requireAccount(TextView t) { t.setText("Conecte sua conta Spotify para carregar seu conteúdo."); }
-    private void loadHome() {
-        if(!account.hasGrant()){requireAccount(homeStatus);return;}
-        if(busy)return;
-        request(homeStatus,()->{
-            JSONArray recent=null, saved=null;String errors="";
-            try{recent=get("me/player/recently-played?limit=10").optJSONArray("items");}catch(Exception e){errors="Histórico indisponível. ";}
-            try{saved=get("me/playlists?limit=10").optJSONArray("items");}catch(Exception e){errors+="Playlists indisponíveis. ";}
-            final JSONArray r=recent,p=saved;
-            runOnUiThread(()->{if(!isDestroyed()){homeItems.removeAllViews();section(homeItems,"Tocadas recentemente",r,"track");section(homeItems,"Suas playlists",p,"");homeLoaded=true;}});
-            return errors.isEmpty()&&(r==null||r.length()==0)&&(p==null||p.length()==0)?"Nenhum conteúdo disponível na conta.":errors;
-        });
-    }
-    private void loadLibrary(String kind) {
-        if(!account.hasGrant()){requireAccount(libraryStatus);return;}
-        if(busy)return;
-        request(libraryStatus,()->{
-            JSONArray list=get(kind.equals("track")?"me/tracks?limit=20":kind.equals("album")?"me/albums?limit=20":"me/playlists?limit=20").optJSONArray("items");
-            if(list==null)throw new IOException("Biblioteca indisponível.");
-            runOnUiThread(()->{if(!isDestroyed()){libraryItems.removeAllViews();renderItems(libraryItems,list,kind.equals("playlist")?"":kind);libraryLoaded=true;}});
-            return list.length()==0?"Sua biblioteca está vazia nesta seção.":"";
-        });
-    }
-    private void browse(String query,String type) {
-        if(query.trim().isEmpty()){searchStatus.setText("Digite o que você quer ouvir.");return;}
-        if(!account.hasGrant()){requireAccount(searchStatus);return;}
-        if(busy)return;
-        int generation=++searchGeneration;
-        request(searchStatus,()->{
-            Uri uri=Uri.parse("https://api.spotify.com/v1/search").buildUpon().appendQueryParameter("q",query.trim()).appendQueryParameter("type",type).appendQueryParameter("limit","10").build();
-            JSONArray list=account.read(uri).getJSONObject(type+"s").getJSONArray("items");
-            runOnUiThread(()->{if(!isDestroyed()&&generation==searchGeneration){searchItems.removeAllViews();renderItems(searchItems,list,"");}});
-            return list.length()==0?"Nenhum resultado encontrado.":"";
-        });
-    }
-    private void showPage(int selected) {
-        if(selected<0||selected>=pages.length)selected=HOME;
-        currentPage=selected;
-        for(int i=0;i<pages.length;i++)pages[i].setVisibility(i==selected?View.VISIBLE:View.GONE);
-        for(int i=0;i<nav.length;i++)nav[i].setTextColor(i==selected?GREEN:MUTED);
-        mini.setVisibility(selected==NOW?View.GONE:View.VISIBLE);
-        scroll.scrollTo(0,0);
-        if(selected==HOME&&!homeLoaded)loadHome();
-        if(selected==LIBRARY&&!libraryLoaded)loadLibrary("track");
-        if(selected==ACCOUNT&&!busy)refreshAccount();
-    }
-    private void refreshAccount() {
-        accountStatus.setText((account.hasGrant()?"Catálogo conectado":"Catálogo não conectado")+"\n"+(streaming.hasGrant()?"Reprodução autorizada":"Reprodução não autorizada"));
-    }
+
+        @Override public void onServiceDisconnected(ComponentName name) {
+            playback = null;
+            mini.setVisibility(View.GONE);
+        }
+    };
+
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);
-        account=new SpotifyAccount(this,false);streaming=new SpotifyAccount(this,true);
-        LinearLayout root=column();root.setBackgroundColor(BG);
-        root.setOnApplyWindowInsetsListener((v,i)->{v.setPadding(i.getSystemWindowInsetLeft(),i.getSystemWindowInsetTop(),i.getSystemWindowInsetRight(),i.getSystemWindowInsetBottom());return i;});
-        scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setClipToPadding(false);
-        LinearLayout container=column();pad(container,20,16);
-        for(int i=0;i<pages.length;i++){pages[i]=column();container.addView(pages[i],new LinearLayout.LayoutParams(-1,-2));}
-        scroll.addView(container);root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
-        LinearLayout home=pages[HOME];addText(home,"Spotifast",34,GREEN,true);gap(home,12);addText(home,"Sua música, sem distrações.",17,MUTED,false);
-        gap(home,16);homeStatus=addText(home,"",15,MUTED,false);
-        action(home,"Conectar / gerenciar conta",true,v->showPage(ACCOUNT));action(home,"Atualizar início",false,v->loadHome());homeItems=column();home.addView(homeItems);
-        LinearLayout search=pages[SEARCH];addText(search,"Pesquisar",32,TEXT,true);gap(search,16);EditText query=field(search,"O que você quer ouvir?");
-        String[] kinds={"track","artist","album","playlist"};Spinner type=new Spinner(this);type.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,new String[]{"Músicas","Artistas","Álbuns","Playlists"}));search.addView(type,new LinearLayout.LayoutParams(-1,dp(48)));
-        action(search,"Pesquisar",true,v->browse(query.getText().toString(),kinds[type.getSelectedItemPosition()]));
-        query.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
-        query.setOnEditorActionListener((v,id,event)->{if(id==android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH){browse(query.getText().toString(),kinds[type.getSelectedItemPosition()]);return true;}return false;});
-        gap(search,12);searchStatus=addText(search,"",15,MUTED,false);searchItems=column();search.addView(searchItems);
-        LinearLayout lib=pages[LIBRARY];addText(lib,"Sua biblioteca",32,TEXT,true);
-        action(lib,"Músicas curtidas",false,v->loadLibrary("track"));action(lib,"Álbuns salvos",false,v->loadLibrary("album"));action(lib,"Playlists",false,v->loadLibrary("playlist"));
-        gap(lib,12);libraryStatus=addText(lib,"",15,MUTED,false);libraryItems=column();lib.addView(libraryItems);
-        LinearLayout settings=pages[ACCOUNT];addText(settings,"Conta",32,TEXT,true);gap(settings,12);
-        accountStatus=addText(settings,"",16,MUTED,false);gap(settings,12);
-        addText(settings,"Conecte o catálogo",22,TEXT,true);
-        addText(settings,"Use um Client ID de um aplicativo Spotify autorizado. Cadastre este endereço de retorno no painel de desenvolvedores:",14,MUTED,false);
-        addText(settings,SpotifyAccount.REDIRECT,14,GREEN,false);
-        action(settings,"Abrir Spotify Developer Dashboard",false,v->startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse("https://developer.spotify.com/dashboard"))));
-        client=field(settings,"Client ID");client.setText(getPreferences(MODE_PRIVATE).getString("client_id",""));
-        action(settings,"Entrar com Spotify",true,v->{String id=client.getText().toString().trim();request(accountStatus,()->{account.login(id,uri->runOnUiThread(()->startActivity(new Intent(Intent.ACTION_VIEW,uri))));getPreferences(MODE_PRIVATE).edit().putString("client_id",id).apply();runOnUiThread(()->{homeLoaded=false;libraryLoaded=false;});return "Catálogo conectado. Volte ao Início.";});});
-        gap(settings,20);addText(settings,"Reprodução",22,TEXT,true);addText(settings,"A reprodução integrada exige Spotify Premium e autorização separada.",14,MUTED,false);
-        action(settings,"Autorizar reprodução Spotify",true,v->request(accountStatus,()->{streaming.login(SpotifyAccount.PLAYBACK_CLIENT,uri->runOnUiThread(()->startActivity(new Intent(Intent.ACTION_VIEW,uri))));return "Reprodução autorizada.";}));
-        action(settings,"Sair da conta",false,v->{startService(new Intent(this,PlaybackService.class).setAction(PlaybackService.STOP));streaming.logout();account.logout();getSharedPreferences("history",MODE_PRIVATE).edit().clear().apply();homeItems.removeAllViews();libraryItems.removeAllViews();searchItems.removeAllViews();detailItems.removeAllViews();selectedTrack=null;lastArt="";image(miniArt,"");image(nowArt,"");homeLoaded=false;libraryLoaded=false;refreshAccount();});
-        gap(settings,24);addText(settings,"Áudio e preferências",22,TEXT,true);action(settings,"Abrir áudio local",false,v->pick(AUDIO));action(settings,"Importar letra (.lrc ou .txt)",false,v->pick(LYRICS));
-        String[] presets=presetNames().split("\n");setPreset(getPreferences(MODE_PRIVATE).getInt("preset",0));
-        action(settings,"Equalizador",false,v->new android.app.AlertDialog.Builder(this).setTitle("Equalizador").setSingleChoiceItems(presets,getPreferences(MODE_PRIVATE).getInt("preset",0),(dialog,index)->{setPreset(index);getPreferences(MODE_PRIVATE).edit().putInt("preset",index).apply();dialog.dismiss();}).show());
-        LinearLayout now=pages[NOW];action(now,"‹ Voltar",false,v->showPage(lastPage>=0&&lastPage<4?lastPage:HOME));gap(now,16);addText(now,"Reproduzindo agora",24,TEXT,true);gap(now,18);
-        nowArt=picture(280);LinearLayout.LayoutParams artP=new LinearLayout.LayoutParams(-1,dp(300));now.addView(nowArt,artP);
-        gap(now,20);nowTitle=addText(now,"Nenhuma faixa selecionada",25,TEXT,true);nowSub=addText(now,"",16,MUTED,false);
-        seek=new SeekBar(this);seek.setProgressTintList(android.content.res.ColorStateList.valueOf(GREEN));now.addView(seek,new LinearLayout.LayoutParams(-1,-2));
-        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onStartTrackingTouch(SeekBar s){seeking=true;}public void onStopTrackingTouch(SeekBar s){if(playback!=null)playback.seek(s.getProgress());seeking=false;}public void onProgressChanged(SeekBar s,int p,boolean user){if(user)elapsed.setText(time(p));}});
-        LinearLayout times=row();elapsed=text("0:00",13,MUTED,false);total=text("0:00",13,MUTED,false);times.addView(elapsed,new LinearLayout.LayoutParams(0,-2,1));times.addView(total);now.addView(times);
-        LinearLayout controls=row();Button prev=transport("‹‹","Faixa anterior",v->{if(playback!=null)playback.previous();});nowPlay=transport("▶","Reproduzir ou pausar",v->{if(playback!=null)playback.toggle();});Button next=transport("››","Próxima faixa",v->{if(playback!=null)playback.next();});controls.addView(prev,new LinearLayout.LayoutParams(0,dp(60),1));controls.addView(nowPlay,new LinearLayout.LayoutParams(0,dp(60),1));controls.addView(next,new LinearLayout.LayoutParams(0,dp(60),1));now.addView(controls);
-        status=addText(now,"",14,MUTED,false);words=addText(now,"",22,TEXT,true);play=nowPlay;
-        action(now,"Abrir faixa no Spotify",false,v->{if(selectedTrack!=null)external(selectedTrack);});
-        LinearLayout detail=pages[DETAIL];action(detail,"‹ Voltar",false,v->showPage(lastPage));detailTitle=addText(detail,"",28,TEXT,true);detailStatus=addText(detail,"",15,MUTED,false);detailItems=column();detail.addView(detailItems);
-        mini=row();pad(mini,12,8);mini.setBackground(shape(SURFACE,14));miniArt=picture(48);mini.addView(miniArt);
-        LinearLayout titles=column();pad(titles,12,0);miniTitle=addText(titles,"Nenhuma faixa",15,TEXT,true);miniTitle.setMaxLines(1);miniSub=addText(titles,"Escolha uma música",12,MUTED,false);miniSub.setMaxLines(1);mini.addView(titles,new LinearLayout.LayoutParams(0,-2,1));
-        miniPlay=transport("▶","Reproduzir ou pausar",v->{if(playback!=null)playback.toggle();});mini.addView(miniPlay,new LinearLayout.LayoutParams(dp(48),dp(48)));mini.setOnClickListener(v->{lastPage=currentPage<4?currentPage:HOME;showPage(NOW);});LinearLayout.LayoutParams miniP=new LinearLayout.LayoutParams(-1,-2);miniP.setMargins(dp(10),dp(6),dp(10),dp(6));root.addView(mini,miniP);
-        tabs=row();String[] labels={"⌂\nInício","⌕\nPesquisar","▤\nBiblioteca","◉\nConta"};for(int i=0;i<labels.length;i++){final int page=i;TextView t=text(labels[i],14,MUTED,true);t.setGravity(android.view.Gravity.CENTER);t.setOnClickListener(v->showPage(page));t.setContentDescription(labels[i].substring(labels[i].indexOf('\n')+1));nav[i]=t;tabs.addView(t,new LinearLayout.LayoutParams(0,dp(64),1));}root.addView(tabs);
-        setContentView(root);showPage(state==null?(account.hasGrant()?HOME:ACCOUNT):state.getInt("page",HOME));
-    }
-    private Button transport(String glyph,String description,View.OnClickListener listener){Button b=new Button(this);b.setAllCaps(false);b.setText(glyph);b.setTextColor(GREEN);b.setTextSize(24);b.setContentDescription(description);b.setBackground(shape(SURFACE,24));b.setOnClickListener(listener);return b;}
-    private String time(int ms){int s=Math.max(0,ms)/1000;return String.format(java.util.Locale.ROOT,"%d:%02d",s/60,s%60);}
-    private void updatePlayer() {
-        boolean ready=playback.ready(),playing=playback.playing();
-        nowPlay.setEnabled(ready);miniPlay.setEnabled(ready);
-        nowPlay.setText(playing?"Ⅱ":"▶");miniPlay.setText(playing?"Ⅱ":"▶");
-        String meta=playback.metadata();
-        if(meta!=null&&!meta.isEmpty())try{
-            JSONObject active=new JSONObject(meta);String uri=active.optString("uri");
-            if(!uri.equals(lastUri)){
-                lastUri=uri;
-                if(selectedTrack==null||!uri.equals(selectedTrack.optString("uri")))selectedTrack=active;
-                if(account.hasGrant()&&uri.startsWith("spotify:track:")){
-                    String id=uri.substring("spotify:track:".length());
-                    if(id.matches("[A-Za-z0-9]+"))network.execute(()->{try{JSONObject item=get("tracks/"+id);runOnUiThread(()->{if(!isDestroyed()&&uri.equals(lastUri)){selectedTrack=item;updateArtwork(item);}});}catch(Exception ignored){}});
-                }
-                updateArtwork(selectedTrack);
+        account = new SpotifyAccount(this, false);
+        streaming = new SpotifyAccount(this, true);
+        setPreset(getPreferences(MODE_PRIVATE).getInt("preset", 0));
+        root = column();
+        root.setBackgroundColor(BG);
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(BG);
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets safe = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
             }
-        }catch(JSONException ignored){}
-        if(!ready&&(meta==null||meta.isEmpty())){lastUri="";selectedTrack=null;if(!lastArt.isEmpty()){lastArt="";image(miniArt,"");image(nowArt,"");}}
-        String title=selectedTrack==null?(ready?"Áudio local":"Nenhuma faixa"):selectedTrack.optString("name","Faixa");
-        String sub=selectedTrack==null?playback.status():subtitle(selectedTrack);
-        if(sub.isEmpty())sub=playback.status();
-        miniTitle.setText(title);nowTitle.setText(title);miniSub.setText(sub);nowSub.setText(sub);status.setText(playback.status());
-        int duration=Math.max(0,playback.duration());int position=Math.max(0,playback.position());
-        if(!seeking){seek.setMax(Math.max(1,duration));seek.setProgress(position);elapsed.setText(time(position));}
-        total.setText(time(duration));seek.setEnabled(ready&&duration>0);
+            return insets;
+        });
+        if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
+        header = row();
+        header.setPadding(dp(20), dp(4), dp(14), dp(4));
+        root.addView(header, new LinearLayout.LayoutParams(-1, -2));
+        banner = text("", 14, MUTED);
+        banner.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        banner.setPadding(dp(20), dp(6), dp(20), dp(8));
+        banner.setVisibility(View.GONE);
+        root.addView(banner);
+        scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
+        scroll.setVerticalScrollBarEnabled(false);
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        createMiniPlayer();
+        createNavigation();
+        setContentView(root);
+        tab = state == null ? 0 : state.getInt("tab", 0);
+        show(tab);
     }
+
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
-        state.putInt("page", currentPage);
+        state.putInt("tab", tab);
+    }
+
+    private void createNavigation() {
+        bottom = row();
+        bottom.setBackgroundColor(PANEL);
+        for (int i = 0; i < tabs.length; i++) {
+            int selected = i;
+            LinearLayout entry = column();
+            entry.setGravity(Gravity.CENTER);
+            entry.setPadding(dp(4), dp(8), dp(4), dp(8));
+            entry.setMinimumHeight(dp(64));
+            entry.setContentDescription(TAB_LABELS[i]);
+            entry.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+            entry.setOnClickListener(view -> show(selected));
+            tabs[i] = entry;
+            bottom.addView(entry, new LinearLayout.LayoutParams(0, -1, 1));
+        }
+        root.addView(bottom, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    private void markTab() {
+        for (int i = 0; i < tabs.length; i++) {
+            boolean selected = i == tab;
+            LinearLayout entry = tabs[i];
+            entry.setSelected(selected);
+            entry.setBackground(ripple(PANEL, 0));
+            entry.removeAllViews();
+            ImageView icon = new ImageView(this);
+            icon.setImageDrawable(new UiIcon(TAB_ICONS[i], selected ? GREEN : MUTED));
+            icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            entry.addView(icon, new LinearLayout.LayoutParams(dp(23), dp(23)));
+            TextView name = text(TAB_LABELS[i], 12, selected ? GREEN : MUTED);
+            name.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            entry.addView(name);
+        }
+    }
+
+    private void show(int target) {
+        if (screen < 3) scrollPositions[tab] = scroll.getScrollY();
+        screen = target;
+        if (target < 3) tab = target;
+        scroll.removeAllViews();
+        header.removeAllViews();
+        bottom.setVisibility(target == NOW_PLAYING ? View.GONE : View.VISIBLE);
+        shownRevision = -1;
+        previousPlaying = null;
+        if (target < 3) {
+            if (pages[tab] == null) pages[tab] = body();
+            scroll.addView(pages[tab]);
+            if (!populated[tab]) {
+                populated[tab] = true;
+                renderTab(tab);
+            }
+            int restore = scrollPositions[tab];
+            scroll.post(() -> scroll.scrollTo(0, restore));
+            toolbar(tab == 0 ? "Spotifast" : TAB_LABELS[tab], null);
+            markTab();
+        } else {
+            LinearLayout page = body();
+            scroll.addView(page);
+            if (target == SETTINGS) {
+                toolbar("Configurações", "back");
+                settings(page);
+            } else if (target == DETAIL) {
+                toolbar(detailItem.type.equals("artist") ? "Artista" : "Coleção", "back");
+                detail(page, detailItem);
+            } else {
+                toolbar("Reprodução", "down");
+                expandedPlayer(page);
+            }
+            scroll.scrollTo(0, 0);
+        }
+        refreshPlayer();
+    }
+
+    private void toolbar(String title, String back) {
+        if (back != null) header.addView(iconButton(back, "Voltar", MUTED, BG, 44, () -> show(tab)));
+        else if (tab == 0) {
+            ImageView brand = new ImageView(this);
+            brand.setImageDrawable(new UiIcon("wave", GREEN));
+            brand.setPadding(dp(8), dp(8), dp(8), dp(8));
+            brand.setBackground(shape(0xff19372a, 12));
+            header.addView(brand, new LinearLayout.LayoutParams(dp(38), dp(38)));
+            spacer(header, 10, true);
+        }
+        TextView name = heading(title, 22);
+        header.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+        if (back == null)
+            header.addView(iconButton("settings", "Configurações", MUTED, PANEL, 44, () -> show(SETTINGS)));
+    }
+
+    private void renderTab(int index) {
+        LinearLayout page = pages[index];
+        page.removeAllViews();
+        if (!account.connected()) {
+            if (index == 0) welcome(page);
+            else {
+                section(page, index == 1 ? "Descubra música" : "Sua coleção", 32);
+                note(page, "Conecte sua conta Spotify para " + (index == 1 ? "pesquisar no catálogo." : "ver suas músicas salvas."));
+                page.addView(button("Conectar Spotify", true, this::connectCatalog));
+            }
+            return;
+        }
+        switch (index) {
+            case 0: home(page); break;
+            case 1: search(page); break;
+            default: library(page); break;
+        }
+    }
+
+    private void welcome(LinearLayout page) {
+        LinearLayout hero = column();
+        hero.setPadding(dp(24), dp(28), dp(24), dp(26));
+        GradientDrawable gradient = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{0xff214436, 0xff192426, PANEL});
+        gradient.setCornerRadius(dp(26));
+        hero.setBackground(gradient);
+        ImageView mark = new ImageView(this);
+        mark.setImageDrawable(new UiIcon("wave", GREEN));
+        mark.setBackground(shape(0xff27503d, 18));
+        mark.setPadding(dp(14), dp(14), dp(14), dp(14));
+        mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        hero.addView(mark, new LinearLayout.LayoutParams(dp(62), dp(62)));
+        spacer(hero, 22, false);
+        hero.addView(heading("Sua música,\nmais perto.", 38));
+        note(hero, "Explore o catálogo e ouça a sua biblioteca do Spotify.");
+        hero.addView(button("Conectar Spotify", true, this::connectCatalog));
+        page.addView(hero);
+        spacer(page, 20, false);
+        page.addView(button("Ouvir arquivos do dispositivo", false, () -> show(SETTINGS)));
+    }
+
+    private void home(LinearLayout page) {
+        TextView greeting = heading("Sua música", 34);
+        page.addView(greeting);
+        fetch(Catalog.API + "me", data -> {
+            String name = data.optString("display_name", "");
+            if (!name.isEmpty() && !"null".equals(name)) greeting.setText("Olá, " + name);
+        }, error -> { });
+        spacer(page, 12, false);
+        page.addView(button("Faixas curtidas", false, () -> { libraryFilter = 0; openLibrary(); }));
+        section(page, "Tocadas recentemente", 24);
+        LinearLayout recent = column();
+        page.addView(recent);
+        load(recent, Catalog.RECENT, null, true, true);
+        section(page, "Suas playlists", 24);
+        LinearLayout playlists = column();
+        page.addView(playlists);
+        load(playlists, Catalog.PLAYLISTS, null, true, false);
+    }
+
+    private void openLibrary() {
+        populated[2] = false;
+        show(2);
+    }
+
+    private void library(LinearLayout page) {
+        section(page, "Sua biblioteca", 32);
+        LinearLayout filters = row();
+        page.addView(filters);
+        LinearLayout list = column();
+        page.addView(list);
+        String[] labels = {"Curtidas", "Álbuns", "Playlists"};
+        String[] endpoints = {Catalog.LIKED, Catalog.ALBUMS, Catalog.PLAYLISTS};
+        filterLibrary(filters, list, endpoints, labels);
+    }
+
+    private void filterLibrary(LinearLayout filters, LinearLayout list, String[] endpoints, String[] labels) {
+        filters.removeAllViews();
+        for (int i = 0; i < labels.length; i++) {
+            int filter = i;
+            chip(filters, labels[i], i == libraryFilter, () -> {
+                libraryFilter = filter;
+                filterLibrary(filters, list, endpoints, labels);
+            });
+        }
+        list.removeAllViews();
+        load(list, endpoints[libraryFilter], null, false, false);
+    }
+
+    private void search(LinearLayout page) {
+        section(page, "Buscar", 32);
+        EditText input = field("Faixa, artista, álbum ou playlist");
+        input.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        input.setText(query);
+        page.addView(input, new LinearLayout.LayoutParams(-1, -2));
+        HorizontalScrollView strip = new HorizontalScrollView(this);
+        strip.setHorizontalScrollBarEnabled(false);
+        LinearLayout filters = row();
+        strip.addView(filters);
+        page.addView(strip);
+        LinearLayout list = column();
+        page.addView(list);
+        String[] types = {"track", "artist", "album", "playlist"};
+        String[] labels = {"Faixas", "Artistas", "Álbuns", "Playlists"};
+        Runnable submit = () -> {
+            query = input.getText().toString().trim();
+            getSystemService(InputMethodManager.class).hideSoftInputFromWindow(input.getWindowToken(), 0);
+            input.clearFocus();
+            searchResults(list, types);
+        };
+        input.setOnEditorActionListener((view, action, event) -> {
+            if (action != EditorInfo.IME_ACTION_SEARCH && (event == null || event.getKeyCode() != KeyEvent.KEYCODE_ENTER))
+                return false;
+            if (event == null || event.getAction() == KeyEvent.ACTION_DOWN) submit.run();
+            return true;
+        });
+        searchChips(filters, labels, () -> {
+            query = input.getText().toString().trim();
+            searchResults(list, types);
+        });
+        searchResults(list, types);
+    }
+
+    private void searchChips(LinearLayout filters, String[] labels, Runnable changed) {
+        filters.removeAllViews();
+        for (int i = 0; i < labels.length; i++) {
+            int filter = i;
+            chip(filters, labels[i], i == searchFilter, () -> {
+                searchFilter = filter;
+                searchChips(filters, labels, changed);
+                changed.run();
+            });
+        }
+    }
+
+    private void searchResults(LinearLayout list, String[] types) {
+        list.removeAllViews();
+        if (query.isEmpty()) {
+            note(list, "Digite um nome e toque em Buscar no teclado.");
+            return;
+        }
+        String type = types[searchFilter];
+        load(list, Catalog.search(query, type), type + "s", false, false);
+    }
+
+    private void detail(LinearLayout page, Catalog.Item item) {
+        ImageView cover = cover(item.type.equals("artist") ? 95 : 20);
+        page.addView(cover, new LinearLayout.LayoutParams(dp(190), dp(190)));
+        artwork.bind(cover, item.artwork, dp(240));
+        section(page, item.name, 32);
+        if (!item.subtitle.isEmpty()) note(page, item.subtitle);
+        page.addView(button("Reproduzir", true, () -> play(item.uri)));
+        String id = item.uri.substring(item.uri.lastIndexOf(':') + 1);
+        if (!id.matches("[A-Za-z0-9]+") || !item.type.matches("artist|album|playlist")) return;
+        page.addView(button("Ver no Spotify", false,
+                () -> openBrowser(Uri.parse("https://open.spotify.com/" + item.type + "/" + id))));
+        section(page, item.type.equals("artist") ? "Álbuns" : "Faixas", 24);
+        switch (item.type) {
+            case "artist": load(page, Catalog.API + "artists/" + id + "/albums?limit=10", null, false, false); break;
+            case "album": load(page, Catalog.API + "albums/" + id + "/tracks?limit=20", null, false, false); break;
+            case "playlist": load(page, Catalog.API + "playlists/" + id + "/items?limit=20", null, false, false); break;
+        }
+    }
+
+    private void load(LinearLayout parent, String endpoint, String key, boolean shelf, boolean recent) {
+        LinearLayout batch = column();
+        parent.addView(batch);
+        note(batch, "Carregando…");
+        fetch(endpoint, data -> {
+            if (batch.getParent() != parent) return;
+            batch.removeAllViews();
+            JSONObject payload = key == null ? data : data.optJSONObject(key);
+            if (payload == null) { note(batch, "O Spotify não retornou esta coleção."); return; }
+            Catalog.Page page = new Catalog.Page(payload);
+            if (page.items.isEmpty()) note(batch, recent ? "Nenhuma faixa recente." : "Nenhum item encontrado.");
+            if (shelf && !page.items.isEmpty()) {
+                HorizontalScrollView strip = new HorizontalScrollView(this);
+                strip.setHorizontalScrollBarEnabled(false);
+                LinearLayout items = row();
+                strip.addView(items);
+                batch.addView(strip);
+                for (Catalog.Item item : page.items) tile(items, item, true);
+            } else for (Catalog.Item item : page.items) tile(batch, item, false);
+            if (!shelf && page.next.startsWith(Catalog.API)) {
+                Button more = button("Carregar mais", false, () -> { });
+                more.setOnClickListener(view -> {
+                    batch.removeView(more);
+                    load(parent, page.next, key, false, recent);
+                });
+                batch.addView(more);
+            }
+        }, error -> {
+            if (batch.getParent() != parent) return;
+            batch.removeAllViews();
+            note(batch, error);
+            batch.addView(button("Tentar novamente", false, () -> {
+                parent.removeView(batch);
+                load(parent, endpoint, key, shelf, recent);
+            }));
+        });
+    }
+
+    private void tile(LinearLayout parent, Catalog.Item item, boolean square) {
+        LinearLayout cell = square ? column() : row();
+        int size = square ? 132 : 54;
+        cell.setPadding(dp(square ? 10 : 8), dp(8), dp(square ? 10 : 8), dp(8));
+        cell.setBackground(ripple(square ? PANEL : BG, 14));
+        if (square) {
+            LinearLayout.LayoutParams space = new LinearLayout.LayoutParams(dp(152), -2);
+            space.setMarginEnd(dp(10));
+            parent.addView(cell, space);
+        } else parent.addView(cell, new LinearLayout.LayoutParams(-1, -2));
+        ImageView image = cover(item.type.equals("artist") ? size / 2 : 9);
+        cell.addView(image, new LinearLayout.LayoutParams(dp(size), dp(size)));
+        artwork.bind(image, item.artwork, dp(size));
+        LinearLayout info = column();
+        info.setPadding(dp(square ? 0 : 10), dp(square ? 8 : 0), dp(6), 0);
+        TextView name = heading(item.name, 16);
+        name.setMaxLines(square ? 2 : 1);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(name);
+        if (!item.subtitle.isEmpty()) {
+            TextView sub = text(item.subtitle, 13, MUTED);
+            sub.setSingleLine();
+            sub.setEllipsize(TextUtils.TruncateAt.END);
+            info.addView(sub);
+        }
+        cell.addView(info, new LinearLayout.LayoutParams(square ? -1 : 0, -2, square ? 0 : 1));
+        if (!square && item.type.equals("track")) {
+            cell.addView(iconButton("play", "Reproduzir " + item.name, GREEN, PANEL, 44, () -> play(item.uri)));
+        }
+        cell.setFocusable(true);
+        cell.setOnClickListener(view -> {
+            if (item.type.equals("track")) play(item.uri);
+            else { detailItem = item; show(DETAIL); }
+        });
+        if (item.type.equals("track")) cell.setOnLongClickListener(view -> {
+            if (playback != null && playback.enqueue(item.uri)) announce("Faixa enviada à fila");
+            else announce("Inicie a reprodução do Spotify para adicionar à fila.");
+            return true;
+        });
+    }
+
+    private void connectCatalog() {
+        LinearLayout fields = column();
+        fields.setPadding(dp(24), dp(4), dp(24), 0);
+        note(fields, "Use um app pessoal do Spotify Developer com este endereço de retorno:");
+        TextView redirect = text(SpotifyAccount.REDIRECT, 15, GREEN);
+        redirect.setTextIsSelectable(true);
+        fields.addView(redirect);
+        EditText id = field("Client ID");
+        id.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        fields.addView(id);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Conectar ao Spotify")
+                .setView(fields).setNegativeButton("Cancelar", null)
+                .setNeutralButton("Painel Spotify", (d, w) -> openBrowser(Uri.parse("https://developer.spotify.com/dashboard")))
+                .setPositiveButton("Continuar", null).show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String value = id.getText().toString().trim();
+            if (!value.matches("[0-9a-fA-F]{32}")) {
+                id.setError("Informe o Client ID de 32 caracteres.");
+                return;
+            }
+            dialog.dismiss();
+            authorize(account, value, this::catalogConnected);
+        });
+        if (account.connected()) actions.execute(() -> {
+            try {
+                String value = account.clientId();
+                main.post(() -> { if (dialog.isShowing() && id.length() == 0) id.setText(value); });
+            } catch (Exception ignored) { }
+        });
+    }
+
+    private void authorize(SpotifyAccount grant, String id, Runnable completion) {
+        if (authPending) {
+            announce("Já há uma autorização em andamento no navegador.");
+            return;
+        }
+        authPending = true;
+        announce("Conclua a autorização no navegador e volte ao Spotifast.");
+        actions.execute(() -> {
+            try {
+                grant.login(id, address -> {
+                    FutureTask<Void> open = new FutureTask<>(() -> {
+                        if (isDestroyed()) throw new IOException("Tela encerrada.");
+                        startActivity(new Intent(Intent.ACTION_VIEW, address));
+                        return null;
+                    });
+                    main.post(open);
+                    try { open.get(10, TimeUnit.SECONDS); }
+                    catch (InterruptedException error) {
+                        Thread.currentThread().interrupt();
+                        open.cancel(false);
+                        throw new IllegalStateException(error);
+                    } catch (ExecutionException | TimeoutException error) {
+                        open.cancel(false);
+                        throw new IllegalStateException("Nenhum navegador disponível.", error);
+                    }
+                });
+                main.post(() -> {
+                    authPending = false;
+                    if (!isDestroyed()) completion.run();
+                });
+            } catch (Exception error) {
+                main.post(() -> {
+                    authPending = false;
+                    if (!isDestroyed()) announce(explain(error));
+                });
+            }
+        });
+    }
+
+    private void catalogConnected() {
+        invalidateCatalog();
+        announce("Conta conectada");
+        show(screen == SETTINGS ? SETTINGS : tab);
+    }
+
+    private void invalidateCatalog() {
+        for (int i = 0; i < pages.length; i++) {
+            populated[i] = false;
+            scrollPositions[i] = 0;
+            if (pages[i] != null) pages[i].removeAllViews();
+        }
+    }
+
+    private void play(String uri) {
+        String canonical = canonicalLink(uri);
+        if (canonical == null || canonical.startsWith("spotify:search:")) {
+            announce("Link do Spotify inválido.");
+            return;
+        }
+        if (!streaming.connected()) {
+            new AlertDialog.Builder(this).setTitle("Ativar reprodução")
+                    .setMessage("Autorize a reprodução uma vez no navegador. Ouvir o catálogo neste dispositivo exige Spotify Premium.")
+                    .setNegativeButton("Agora não", null)
+                    .setPositiveButton("Autorizar", (d, w) -> authorize(streaming, SpotifyAccount.PLAYBACK_CLIENT,
+                            () -> {
+                                if (visible) startTrack(canonical);
+                                else {
+                                    authorizedTrack = canonical;
+                                    announce("Reprodução ativada. Volte ao Spotifast para ouvir.");
+                                }
+                            })).show();
+        } else startTrack(canonical);
+    }
+
+    private void startTrack(String uri) {
+        if (busy) return;
+        busy = true;
+        actions.execute(() -> {
+            try {
+                String token = streaming.token();
+                main.post(() -> {
+                    busy = false;
+                    if (!visible || isDestroyed()) return;
+                    try {
+                        startForegroundService(new Intent(this, PlaybackService.class).setAction(PlaybackService.STREAM)
+                                .putExtra("track", uri).putExtra("token", token));
+                        announce("");
+                    } catch (IllegalStateException error) { announce("Abra o app para iniciar a reprodução."); }
+                });
+            } catch (Exception error) {
+                main.post(() -> { busy = false; if (!isDestroyed()) announce(explain(error)); });
+            }
+        });
+    }
+
+    private void settings(LinearLayout page) {
+        section(page, "Conta Spotify", 25);
+        note(page, account.connected() ? "Catálogo conectado" : "Conecte o catálogo com seu Client ID.");
+        page.addView(button(account.connected() ? "Reconectar catálogo" : "Conectar Spotify", true, this::connectCatalog));
+        page.addView(button(streaming.connected() ? "Renovar autorização de reprodução" : "Ativar reprodução", false,
+                () -> authorize(streaming, SpotifyAccount.PLAYBACK_CLIENT, () -> {
+                    announce("Reprodução autorizada");
+                    if (screen == SETTINGS) show(SETTINGS);
+                })));
+        if (account.connected() || streaming.connected()) {
+            page.addView(button("Sair do Spotify", false, () -> {
+                if (busy || authPending) { announce("Aguarde a solicitação atual."); return; }
+                startService(new Intent(this, PlaybackService.class).setAction(PlaybackService.STOP));
+                streaming.logout();
+                account.logout();
+                getSharedPreferences("history", MODE_PRIVATE).edit().clear().apply();
+                invalidateCatalog();
+                announce("");
+                show(0);
+            }));
+        }
+        section(page, "No dispositivo", 25);
+        page.addView(button("Abrir áudio", false, () -> pick(AUDIO)));
+        page.addView(button("Importar letra (.lrc ou .txt)", false, () -> pick(LYRICS)));
+        page.addView(button("Equalizador", false, () -> new AlertDialog.Builder(this)
+                .setTitle("Equalizador Spotify")
+                .setSingleChoiceItems(presetNames().split("\n"), getPreferences(MODE_PRIVATE).getInt("preset", 0),
+                        (dialog, index) -> {
+                            setPreset(index);
+                            getPreferences(MODE_PRIVATE).edit().putInt("preset", index).apply();
+                            dialog.dismiss();
+                        }).show()));
+        section(page, "Histórico neste dispositivo", 22);
+        try {
+            JSONArray history = new JSONArray(getSharedPreferences("history", MODE_PRIVATE).getString("tracks", "[]"));
+            if (history.length() == 0) note(page, "Nenhuma faixa reproduzida neste dispositivo.");
+            else {
+                LinearLayout entries = column();
+                page.addView(entries);
+                for (int i = 0; i < history.length(); i++) {
+                    JSONObject item = history.optJSONObject(i);
+                    if (item != null) tile(entries, new Catalog.Item(item, "track"), false);
+                }
+            }
+        } catch (JSONException error) { note(page, "Histórico indisponível."); }
+        section(page, "Abrir link do Spotify", 22);
+        EditText link = field("Cole o link da faixa, álbum ou playlist");
+        page.addView(link);
+        page.addView(button("Reproduzir link", false, () -> play(link.getText().toString())));
+    }
+
+    private void createMiniPlayer() {
+        mini = row();
+        mini.setPadding(dp(10), dp(6), dp(8), dp(6));
+        mini.setBackground(ripple(CARD, 16));
+        LinearLayout.LayoutParams box = new LinearLayout.LayoutParams(-1, -2);
+        box.setMargins(dp(10), dp(4), dp(10), dp(6));
+        root.addView(mini, box);
+        miniArt = cover(8);
+        mini.addView(miniArt, new LinearLayout.LayoutParams(dp(46), dp(46)));
+        LinearLayout details = column();
+        details.setPadding(dp(8), 0, dp(8), 0);
+        miniTitle = heading("", 15);
+        miniTitle.setSingleLine();
+        miniTitle.setEllipsize(TextUtils.TruncateAt.END);
+        miniSubtitle = text("", 12, MUTED);
+        miniSubtitle.setSingleLine();
+        miniSubtitle.setEllipsize(TextUtils.TruncateAt.END);
+        details.addView(miniTitle);
+        details.addView(miniSubtitle);
+        mini.addView(details, new LinearLayout.LayoutParams(0, -2, 1));
+        miniPlay = iconButton("play", "Reproduzir", INK, CARD, 46, this::togglePlayer);
+        mini.addView(miniPlay);
+        mini.setOnClickListener(view -> show(NOW_PLAYING));
+        mini.setVisibility(View.GONE);
+    }
+
+    private void expandedPlayer(LinearLayout page) {
+        int size = Math.min(430, Math.max(140, getResources().getConfiguration().screenWidthDp - 44));
+        bigArt = cover(18);
+        LinearLayout.LayoutParams artworkBox = new LinearLayout.LayoutParams(dp(size), dp(size));
+        artworkBox.gravity = Gravity.CENTER_HORIZONTAL;
+        artworkBox.topMargin = dp(8);
+        artworkBox.bottomMargin = dp(22);
+        page.addView(bigArt, artworkBox);
+        bigTitle = heading("", 30);
+        page.addView(bigTitle);
+        bigArtist = text("", 16, MUTED);
+        page.addView(bigArtist);
+        spacer(page, 16, false);
+        progress = new SeekBar(this);
+        progress.setContentDescription("Posição da faixa");
+        progress.setProgressTintList(ColorStateList.valueOf(GREEN));
+        progress.setThumbTintList(ColorStateList.valueOf(GREEN));
+        progress.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onStartTrackingTouch(SeekBar bar) { seeking = true; }
+            @Override public void onStopTrackingTouch(SeekBar bar) {
+                if (playback != null) playback.seek(bar.getProgress());
+                seeking = false;
+            }
+            @Override public void onProgressChanged(SeekBar bar, int value, boolean user) {
+                if (user) {
+                    elapsed.setText(time(value));
+                    if (!seeking && playback != null) playback.seek(value);
+                }
+            }
+        });
+        page.addView(progress);
+        LinearLayout times = row();
+        elapsed = text("0:00", 12, MUTED);
+        total = text("0:00", 12, MUTED);
+        times.addView(elapsed, new LinearLayout.LayoutParams(0, -2, 1));
+        times.addView(total);
+        page.addView(times);
+        spacer(page, 12, false);
+        LinearLayout transport = row();
+        transport.setGravity(Gravity.CENTER);
+        previous = iconButton("previous", "Faixa anterior", INK, BG, 56, () -> skip(false));
+        next = iconButton("next", "Próxima faixa", INK, BG, 56, () -> skip(true));
+        bigPlay = iconButton("play", "Reproduzir", DARK, GREEN, 72, this::togglePlayer);
+        transport.addView(previous);
+        spacer(transport, 12, true);
+        transport.addView(bigPlay);
+        spacer(transport, 12, true);
+        transport.addView(next);
+        page.addView(transport);
+        words = text("", 22, MUTED);
+        words.setPadding(0, dp(20), 0, 0);
+        page.addView(words);
+    }
+
+    private void refreshPlayer() {
+        if (playback == null) return;
+        boolean active = playback.active();
+        mini.setVisibility(active && screen != NOW_PLAYING ? View.VISIBLE : View.GONE);
+        boolean playing = playback.playing();
+        if (previousPlaying == null || playing != previousPlaying) {
+            previousPlaying = playing;
+            setPlayIcon(miniPlay, playing, INK);
+            if (screen == NOW_PLAYING) setPlayIcon(bigPlay, playing, DARK);
+        }
+        miniPlay.setEnabled(playback.ready());
+        if (shownRevision != playback.trackRevision()) {
+            shownRevision = playback.trackRevision();
+            String title = playback.title();
+            if (title == null || title.isEmpty()) title = active ? "Carregando faixa…" : "Reprodução encerrada";
+            miniTitle.setText(title);
+            miniSubtitle.setText(playback.artist());
+            artwork.bind(miniArt, playback.cover(), dp(56));
+            if (screen == NOW_PLAYING) {
+                bigTitle.setText(title);
+                bigArtist.setText(playback.artist());
+                artwork.bind(bigArt, playback.cover(), dp(430));
+            }
+        }
+        String state = playback.message();
+        if (!state.equals(lastStatus)) {
+            lastStatus = state;
+            if (!active && !state.equals("Escolha uma faixa no dispositivo.")) announce(state);
+        }
+        if (screen == NOW_PLAYING) {
+            int position = playback.position();
+            int duration = playback.duration();
+            bigPlay.setEnabled(playback.ready());
+            previous.setEnabled(playback.canSkip());
+            next.setEnabled(playback.canSkip());
+            progress.setEnabled(playback.ready() && duration > 0);
+            if (!seeking) {
+                progress.setMax(Math.max(1, duration));
+                progress.setProgress(position);
+                elapsed.setText(time(position));
+            }
+            total.setText(time(duration));
+            String line = lyricAt(position);
+            if (!TextUtils.equals(words.getText(), line)) words.setText(line);
+        }
+    }
+
+    private static String time(int millis) {
+        int seconds = Math.max(0, millis / 1000);
+        return String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60);
+    }
+
+    private void togglePlayer() {
+        if (playback != null && playback.ready()) playback.toggle();
+    }
+
+    private void skip(boolean forward) {
+        if (playback != null) playback.skip(forward);
+    }
+
+    private void setPlayIcon(ImageButton view, boolean playing, int color) {
+        view.setImageDrawable(new UiIcon(playing ? "pause" : "play", color));
+        view.setContentDescription(playing ? "Pausar" : "Reproduzir");
+    }
+
+    private String lyricAt(int position) {
+        if (lyrics == null) return plainLyrics;
+        int lo = 0, hi = lyrics.length();
+        while (lo < hi) {
+            int mid = (lo + hi) / 2;
+            if (lyrics.optJSONObject(mid).optLong("at_ms") <= position) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo == 0 ? "" : lyrics.optJSONObject(lo - 1).optString("text");
     }
 
     private void pick(int kind) {
@@ -361,75 +798,221 @@ public final class PlayerActivity extends Activity {
         super.onActivityResult(code, result, data);
         if (result != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
-        if (code == AUDIO) openAudio(uri);
-        if (code == LYRICS) openLyrics(uri);
+        if (code == AUDIO) {
+            startForegroundService(new Intent(this, PlaybackService.class).setAction(PlaybackService.OPEN).setData(uri));
+            announce("");
+            show(NOW_PLAYING);
+        } else if (code == LYRICS) openLyrics(uri);
     }
-
-    private void openAudio(Uri uri) {
-        Intent open = new Intent(this, PlaybackService.class).setAction(PlaybackService.OPEN).setData(uri);
-        startForegroundService(open);
-    }
-
-    private final Runnable tick = new Runnable() {
-        @Override public void run() {
-            if (playback == null) { main.postDelayed(this, 300); return; }
-            updatePlayer();
-            if (lines != null) {
-                int position = playback.position();
-                int lo = 0, hi = lines.length();
-                while (lo < hi) {
-                    int mid = lo + (hi - lo) / 2;
-                    if (lines.optJSONObject(mid).optLong("at_ms") <= position) lo = mid + 1;
-                    else hi = mid;
-                }
-                if (activeLine != lo - 1) {
-                    activeLine = lo - 1;
-                    words.setText(lo == 0 ? "" : lines.optJSONObject(activeLine).optString("text"));
-                }
-            }
-            main.postDelayed(this, playback.playing() ? 150 : 750);
-        }
-    };
 
     private void openLyrics(Uri uri) {
         int request = ++lyricRequest;
-        files.execute(() -> {
-            try (InputStream input = getContentResolver().openInputStream(uri)) {
+        actions.execute(() -> {
+            try (InputStream input = getContentResolver().openInputStream(uri);
+                 ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
                 if (input == null) throw new IOException();
-                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
                 byte[] block = new byte[8192];
-                int count;
-                while ((count = input.read(block)) != -1) {
+                for (int count; (count = input.read(block)) != -1;) {
                     if (bytes.size() + count > 1024 * 1024) throw new IOException();
                     bytes.write(block, 0, count);
                 }
-                JSONObject lyrics = new JSONObject(parseLyrics(bytes.toString(StandardCharsets.UTF_8.name())));
-                JSONArray parsed = lyrics.getJSONArray("lines");
-                boolean timed = lyrics.getBoolean("synced");
-                StringBuilder text = new StringBuilder();
-                if (!timed) for (int i = 0; i < parsed.length(); i++)
-                    text.append(parsed.getJSONObject(i).getString("text")).append('\n');
-                runOnUiThread(() -> {
+                JSONObject parsed = new JSONObject(parseLyrics(bytes.toString(StandardCharsets.UTF_8.name())));
+                JSONArray lines = parsed.getJSONArray("lines");
+                boolean timed = parsed.getBoolean("synced");
+                StringBuilder copy = new StringBuilder();
+                if (!timed) for (int i = 0; i < lines.length(); i++)
+                    copy.append(lines.getJSONObject(i).getString("text")).append('\n');
+                main.post(() -> {
                     if (request != lyricRequest || isDestroyed()) return;
-                    activeLine = -2;
-                    lines = timed ? parsed : null;
-                    words.setText(timed ? "Letra sincronizada carregada" : text.toString());
+                    lyrics = timed ? lines : null;
+                    plainLyrics = copy.toString();
+                    announce("Letra adicionada à tela de reprodução.");
                 });
             } catch (Exception error) {
-                runOnUiThread(() -> {
-                    if (!isDestroyed() && request == lyricRequest)
-                        status.setText("Não foi possível ler a letra (limite de 1 MiB).");
-                });
+                main.post(() -> { if (!isDestroyed() && request == lyricRequest)
+                    announce("Não foi possível ler a letra. Limite de 1 MiB."); });
             }
         });
     }
 
+    interface Data { void accept(JSONObject value); }
+    interface Failure { void accept(String message); }
+
+    private void fetch(String endpoint, Data success, Failure failure) {
+        network.execute(() -> {
+            try {
+                JSONObject result = account.read(Uri.parse(endpoint));
+                main.post(() -> { if (!isDestroyed()) success.accept(result); });
+            } catch (Exception error) {
+                main.post(() -> { if (!isDestroyed()) failure.accept(explain(error)); });
+            }
+        });
+    }
+
+    private static String explain(Exception error) {
+        if (error instanceof SpotifyAccount.ApiError) {
+            switch (((SpotifyAccount.ApiError) error).status) {
+                case 401: return "Sessão expirada. Reconecte o Spotify nas configurações.";
+                case 403: return "O Spotify restringiu este acesso. Confira as permissões do app pessoal e reconecte a conta.";
+                case 404: return "Esta coleção não está disponível para a sua conta.";
+                case 429: return "Limite de consultas do Spotify. Tente novamente em instantes.";
+                default: return error.getMessage();
+            }
+        }
+        if (error instanceof IOException && error.getMessage() != null &&
+                (error.getMessage().startsWith("Login cancelado") || error.getMessage().startsWith("Tempo de login")))
+            return error.getMessage();
+        return "Não foi possível concluir. Confira a conexão e tente novamente.";
+    }
+
+    private void openBrowser(Uri address) {
+        try { startActivity(new Intent(Intent.ACTION_VIEW, address)); }
+        catch (ActivityNotFoundException error) { announce("Instale um navegador para continuar."); }
+    }
+
+    private void announce(String message) {
+        banner.setText(message);
+        banner.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
+    private int dp(float size) { return Math.round(size * getResources().getDisplayMetrics().density); }
+    private LinearLayout column() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        return layout;
+    }
+    private LinearLayout row() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setGravity(Gravity.CENTER_VERTICAL);
+        return layout;
+    }
+    private LinearLayout body() {
+        LinearLayout layout = column();
+        layout.setPadding(dp(20), dp(16), dp(20), dp(26));
+        return layout;
+    }
+    private GradientDrawable shape(int color, int radius) {
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(color);
+        background.setCornerRadius(dp(radius));
+        return background;
+    }
+    private RippleDrawable ripple(int color, int radius) {
+        return new RippleDrawable(ColorStateList.valueOf(0x2effffff), shape(color, radius), null);
+    }
+    private TextView text(String content, int size, int color) {
+        TextView label = new TextView(this);
+        label.setText(content);
+        label.setTextColor(color);
+        label.setTextSize(size);
+        label.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+        return label;
+    }
+    private TextView heading(String content, int size) {
+        TextView label = text(content, size, INK);
+        label.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        label.setLetterSpacing(-0.025f);
+        return label;
+    }
+    private void section(LinearLayout layout, String title, int size) {
+        TextView label = heading(title, size);
+        if (Build.VERSION.SDK_INT >= 28) label.setAccessibilityHeading(true);
+        label.setPadding(0, dp(16), 0, dp(9));
+        layout.addView(label);
+    }
+    private void note(LinearLayout layout, String copy) {
+        TextView label = text(copy, 15, MUTED);
+        label.setLineSpacing(dp(3), 1f);
+        label.setPadding(0, dp(5), 0, dp(12));
+        layout.addView(label);
+    }
+    private void spacer(LinearLayout parent, int size, boolean horizontal) {
+        parent.addView(new Space(this), new LinearLayout.LayoutParams(horizontal ? dp(size) : 1, horizontal ? 1 : dp(size)));
+    }
+    private Button button(String label, boolean primary, Runnable action) {
+        Button view = new Button(this);
+        view.setText(label);
+        view.setAllCaps(false);
+        view.setTextColor(primary ? DARK : INK);
+        view.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        view.setTextSize(14);
+        view.setMinHeight(dp(48));
+        view.setMinimumHeight(dp(48));
+        view.setPadding(dp(16), dp(9), dp(16), dp(9));
+        view.setBackground(ripple(primary ? GREEN : CARD, 16));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = dp(6);
+        params.bottomMargin = dp(5);
+        view.setLayoutParams(params);
+        view.setOnClickListener(button -> action.run());
+        return view;
+    }
+    private void chip(LinearLayout parent, String name, boolean selected, Runnable action) {
+        Button chip = button(name, selected, action);
+        LinearLayout.LayoutParams space = new LinearLayout.LayoutParams(-2, -2);
+        space.setMargins(0, dp(6), dp(7), dp(8));
+        chip.setMinWidth(0);
+        chip.setMinimumWidth(0);
+        chip.setPadding(dp(12), dp(6), dp(12), dp(6));
+        chip.setSelected(selected);
+        parent.addView(chip, space);
+    }
+    private ImageButton iconButton(String icon, String label, int tint, int color, int size, Runnable action) {
+        ImageButton view = new ImageButton(this);
+        view.setImageDrawable(new UiIcon(icon, tint));
+        view.setContentDescription(label);
+        view.setPadding(dp(size / 4f), dp(size / 4f), dp(size / 4f), dp(size / 4f));
+        view.setBackground(ripple(color, size / 2));
+        view.setLayoutParams(new LinearLayout.LayoutParams(dp(size), dp(size)));
+        view.setOnClickListener(button -> action.run());
+        return view;
+    }
+    private EditText field(String hint) {
+        EditText view = new EditText(this);
+        view.setSingleLine(true);
+        view.setHint(hint);
+        view.setTextColor(INK);
+        view.setHintTextColor(MUTED);
+        view.setTextSize(15);
+        view.setPadding(dp(14), dp(14), dp(14), dp(14));
+        view.setBackground(shape(CARD, 14));
+        return view;
+    }
+    private ImageView cover(int radius) {
+        ImageView image = new ImageView(this);
+        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        image.setBackground(shape(PANEL, radius));
+        image.setClipToOutline(true);
+        image.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        return image;
+    }
+
+    private final Runnable tick = new Runnable() {
+        @Override public void run() {
+            refreshPlayer();
+            main.postDelayed(this, playback != null && playback.playing() ? 200 : 500);
+        }
+    };
     @Override protected void onStart() {
         super.onStart();
         bound = bindService(new Intent(this, PlaybackService.class), connection, BIND_AUTO_CREATE);
         main.post(tick);
     }
+    @Override protected void onResume() {
+        super.onResume();
+        visible = true;
+        if (authorizedTrack != null) {
+            String track = authorizedTrack;
+            authorizedTrack = null;
+            startTrack(track);
+        }
+    }
 
+    @Override public void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        if (screen == NOW_PLAYING) show(NOW_PLAYING);
+    }
+    @Override protected void onPause() { visible = false; super.onPause(); }
     @Override protected void onStop() {
         main.removeCallbacks(tick);
         if (bound) unbindService(connection);
@@ -437,11 +1020,15 @@ public final class PlayerActivity extends Activity {
         playback = null;
         super.onStop();
     }
-
+    @Override public void onBackPressed() {
+        if (screen >= 3) show(tab);
+        else if (tab != 0) show(0);
+        else super.onBackPressed();
+    }
     @Override protected void onDestroy() {
-        files.shutdownNow();
         network.shutdownNow();
-        images.shutdownNow();
+        actions.shutdownNow();
+        artwork.close();
         super.onDestroy();
     }
 }
