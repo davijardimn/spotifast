@@ -1,0 +1,9 @@
+# Arquitetura Android
+
+A Activity Java fornece as abas, campos de texto, seletor SAF e integração com o navegador do sistema. A avaliação de eframe com GameActivity passou pelo backend Android de acessibilidade e encontrou uma dependência incondicional de rfd sem implementação Android. A Activity nativa permite integrar navegador, permissões de URI e sessão de mídia desde a primeira versão. O processo Android carrega a biblioteca Rust como cdylib via JNI.
+
+O crate android/native compila diretamente os módulos originais de links, textos sincronizados, equalização e limitação. O desktop importa o mesmo parser por src/lyrics.rs. A revisão do librespot é a mesma de Cargo.toml no projeto original. O player solicita PCM estéreo, aplica o EQ e o limitador antes da conversão para float e escreve blocos completos ou parciais em AAudio. O serviço observa os eventos do player e encaminha pausa, continuação e busca. Para documentos locais, MediaPlayer usa o descritor fornecido pelo ContentResolver.
+
+A Activity liga-se ao PlaybackService para mostrar posição e controles. O serviço possui a MediaSession, recebe mudanças de foco e a desconexão de saída, mantém uma notificação de reprodução e libera recursos ao encerrar. O estado atual usa uma sessão por faixa Spotify. A resiliência a troca de rede e a continuidade da fila ainda requerem uma sessão duradoura.
+
+Cada autorização OAuth usa um verificador PKCE, desafio SHA-256 e estado aleatórios. O listener escuta somente no loopback, antes de abrir o navegador. A autorização pessoal da Web API usa a porta 8989 e a de reprodução usa 8898, como no original. Tokens são cifrados com AES-GCM com chave do Android Keystore e armazenados na área privada do aplicativo. O cache de áudio fica em getCacheDir(). A cópia de segurança automática está desativada.
