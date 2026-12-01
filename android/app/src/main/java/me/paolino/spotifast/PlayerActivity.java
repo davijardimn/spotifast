@@ -1,9 +1,8 @@
 package me.paolino.spotifast;
 
 import android.app.Activity;
-import android.content.Intent;
-import android.media.AudioAttributes;
-import android.media.MediaPlayer;
+import android.content.*;
+import android.os.IBinder;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -21,8 +20,14 @@ public final class PlayerActivity extends Activity {
     static { System.loadLibrary("spotifast_android"); }
     private static native String parseLyrics(String text);
     private static final int AUDIO = 1, LYRICS = 2;
-    private MediaPlayer player;
-    private boolean ready;
+    private PlaybackService playback;
+    private boolean bound;
+    private final ServiceConnection connection = new ServiceConnection() {
+        public void onServiceConnected(ComponentName name, IBinder binder) {
+            playback = ((PlaybackService.LocalBinder) binder).service();
+        }
+        public void onServiceDisconnected(ComponentName name) { playback = null; }
+    };
     private JSONArray lines;
     private int activeLine = -1;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -91,7 +96,7 @@ public final class PlayerActivity extends Activity {
         label("Spotifast", 32).setTextColor(0xff55df94);
         status = label("Escolha uma faixa no dispositivo.", 16);
         button("Abrir áudio", v -> pick(AUDIO));
-        play = button("Reproduzir", v -> toggle());
+        play = button("Reproduzir", v -> { if (playback != null) playback.toggle(); });
         play.setEnabled(false);
         button("Abrir letra (.lrc ou .txt)", v -> pick(LYRICS));
         words = label("", 24);
@@ -153,56 +158,18 @@ public final class PlayerActivity extends Activity {
     }
 
     private void openAudio(Uri uri) {
-        releasePlayer();
-        status.setText("Carregando áudio…");
-        player = new MediaPlayer();
-        try {
-            player.setAudioAttributes(new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build());
-            player.setOnPreparedListener(p -> {
-                if (p != player) return;
-                ready = true;
-                play.setEnabled(true);
-                status.setText("Faixa pronta");
-            });
-            player.setOnCompletionListener(p -> {
-                p.seekTo(0);
-                play.setText("Reproduzir");
-                main.removeCallbacks(tick);
-            });
-            player.setOnErrorListener((p, what, extra) -> {
-                releasePlayer();
-                status.setText("Falha ao reproduzir o áudio.");
-                return true;
-            });
-            player.setDataSource(this, uri);
-            player.prepareAsync();
-        } catch (IOException | RuntimeException error) {
-            releasePlayer();
-            status.setText("Não foi possível abrir este áudio.");
-        }
-    }
-
-    private void toggle() {
-        if (!ready) return;
-        if (player.isPlaying()) {
-            player.pause();
-            play.setText("Reproduzir");
-            main.removeCallbacks(tick);
-        } else {
-            player.start();
-            play.setText("Pausar");
-            main.removeCallbacks(tick);
-            tick.run();
-        }
+        Intent open = new Intent(this, PlaybackService.class).setAction(PlaybackService.OPEN).setData(uri);
+        startForegroundService(open);
     }
 
     private final Runnable tick = new Runnable() {
         @Override public void run() {
-            if (!ready || !player.isPlaying()) return;
+            if (playback == null) { main.postDelayed(this, 300); return; }
+            play.setEnabled(playback.ready());
+            play.setText(playback.playing() ? "Pausar" : "Reproduzir");
+            if (!status.getText().toString().equals(playback.status())) status.setText(playback.status());
             if (lines != null) {
-                int position = player.getCurrentPosition();
+                int position = playback.position();
                 int lo = 0, hi = lines.length();
                 while (lo < hi) {
                     int mid = lo + (hi - lo) / 2;
@@ -214,7 +181,7 @@ public final class PlayerActivity extends Activity {
                     words.setText(lo == 0 ? "" : lines.optJSONObject(activeLine).optString("text"));
                 }
             }
-            main.postDelayed(this, 150);
+            main.postDelayed(this, playback.playing() ? 150 : 750);
         }
     };
 
@@ -251,22 +218,21 @@ public final class PlayerActivity extends Activity {
         });
     }
 
-    private void releasePlayer() {
-        main.removeCallbacks(tick);
-        ready = false;
-        play.setEnabled(false);
-        play.setText("Reproduzir");
-        if (player != null) player.release();
-        player = null;
+    @Override protected void onStart() {
+        super.onStart();
+        bound = bindService(new Intent(this, PlaybackService.class), connection, BIND_AUTO_CREATE);
+        main.post(tick);
     }
 
     @Override protected void onStop() {
-        if (ready && player.isPlaying()) toggle();
+        main.removeCallbacks(tick);
+        if (bound) unbindService(connection);
+        bound = false;
+        playback = null;
         super.onStop();
     }
 
     @Override protected void onDestroy() {
-        releasePlayer();
         files.shutdownNow();
         network.shutdownNow();
         super.onDestroy();
