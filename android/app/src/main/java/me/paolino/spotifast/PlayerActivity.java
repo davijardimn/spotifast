@@ -31,6 +31,48 @@ public final class PlayerActivity extends Activity {
     private Button play;
     private LinearLayout layout;
     private int lyricRequest;
+    private SpotifyAccount account;
+    private final ExecutorService network = Executors.newSingleThreadExecutor();
+    private TextView results;
+    private boolean busy;
+
+    interface Request { String run() throws Exception; }
+
+    private void request(Request job) {
+        if (busy) return;
+        busy = true;
+        results.setText("Carregando…");
+        network.execute(() -> {
+            String message;
+            try { message = job.run(); }
+            catch (Exception error) {
+                message = error instanceof IOException ? error.getMessage() : "Não foi possível concluir a solicitação.";
+            }
+            String result = message;
+            runOnUiThread(() -> {
+                busy = false;
+                if (!isDestroyed()) results.setText(result);
+            });
+        });
+    }
+
+    private void browse(String query, boolean library) {
+        request(() -> {
+            Uri.Builder path = Uri.parse("https://api.spotify.com/v1/" + (library ? "me/tracks" : "search")).buildUpon()
+                    .appendQueryParameter("limit", "10");
+            if (!library) path.appendQueryParameter("type", "track").appendQueryParameter("q", query);
+            JSONObject response = account.read(path.build());
+            JSONArray items = (library ? response : response.getJSONObject("tracks")).getJSONArray("items");
+            StringBuilder names = new StringBuilder();
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject item = items.optJSONObject(i);
+                if (library && item != null) item = item.optJSONObject("track");
+                if (item != null) names.append(item.optString("name")).append("\n");
+            }
+            return names.length() == 0 ? "Nenhuma faixa encontrada." : names.toString().trim();
+        });
+    }
+
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -53,6 +95,31 @@ public final class PlayerActivity extends Activity {
         play.setEnabled(false);
         button("Abrir letra (.lrc ou .txt)", v -> pick(LYRICS));
         words = label("", 24);
+        account = new SpotifyAccount(this);
+        label("Spotify", 24);
+        EditText client = new EditText(this);
+        client.setSingleLine();
+        client.setHint("Client ID do seu app Spotify");
+        layout.addView(client);
+        label("URI de redirecionamento: " + SpotifyAccount.REDIRECT, 14);
+        button("Entrar no Spotify", v -> {
+            String id = client.getText().toString().trim();
+            request(() -> {
+                account.login(id, uri -> startActivity(new Intent(Intent.ACTION_VIEW, uri)));
+                return "Sessão iniciada";
+            });
+        });
+        EditText query = new EditText(this);
+        query.setHint("Nome da faixa");
+        query.setSingleLine();
+        layout.addView(query);
+        button("Pesquisar faixas", v -> browse(query.getText().toString(), false));
+        button("Faixas curtidas", v -> browse("", true));
+        button("Sair do Spotify", v -> request(() -> {
+            account.logout();
+            return "Sessão encerrada";
+        }));
+        results = label("", 16);
     }
 
     private TextView label(String text, int size) {
@@ -201,6 +268,7 @@ public final class PlayerActivity extends Activity {
     @Override protected void onDestroy() {
         releasePlayer();
         files.shutdownNow();
+        network.shutdownNow();
         super.onDestroy();
     }
 }
