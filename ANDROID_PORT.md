@@ -8,7 +8,7 @@ Prévia ARM64 baseada em b6e923d8456a. O fork de desenvolvimento usa a branch an
 | --- | --- | --- |
 | M1 | Activity Android, Gradle, biblioteca Rust JNI, seleção de arquivos com SAF e APK ARM64 | Validação em modelos físicos |
 | M2 | Abas Player, Explorar e Conta, dois fluxos PKCE em navegador externo, Android Keystore, renovação e saída | Validar consentimento, negação, retorno e expiração com conta autorizada. Melhorar recuperação após morte do processo |
-| M3 | librespot da mesma revisão do desktop, decodificação Rust, saída AAudio, reprodução de URI de faixa, pesquisa de faixas e primeira página de curtidas | Validar streaming autenticado; implementar navegação de artistas, álbuns e playlists, mutações, fila, histórico e Connect |
+| M3 | librespot da mesma revisão do desktop, decodificação Rust, saída AAudio, sessão Spirc, pesquisa por tipo, primeira página de curtidas, envio à fila e histórico local | Validar streaming, Connect e fila com conta. Implementar visualização e edição da fila, paginação e gerenciamento de playlists |
 | M4 | Serviço de primeiro plano, MediaSession, notificação, foco de áudio, desconexão de fones e comandos de transporte | Testar chamadas, Bluetooth, tela bloqueada e troca de saída em aparelho |
 | M5 | Letras LRC ou texto via SAF, posição do player, presets do EQ original, limitador e cache de áudio limitado a 128 MiB | Letras online, capas, temas e skins, visualização projectM, personalização das bandas |
 | M6 | Pipeline Rust e Android, APK debug, verificação de arquitetura e alinhamento | Regressão desktop completa, testes de rede instável, desempenho, bateria e assinatura de distribuição |
@@ -19,4 +19,4 @@ O desktop também inclui episódios e programas, rádios, recomendações, lanç
 
 ## Continuação
 
-A prioridade de validação é autorizar reprodução na aba Conta e abrir uma faixa disponível na aba Explorar. Registrar apenas o resultado e o estágio de falha. Em seguida, evoluir a sessão por faixa para uma sessão persistente de librespot com Spirc, reconexão e fila segundo docs/_reference/queue.md. As verificações executadas constam em ANDROID_TESTING.md.
+A prioridade de validação é autorizar reprodução na aba Conta e abrir uma faixa disponível na aba Explorar. Registrar apenas o resultado e o estágio de falha. Em seguida, verificar os eventos de Spirc ao carregar outra faixa, adicionar à fila e perder conexão. Implementar reconexão e a visualização da fila segundo docs/_reference/queue.md. As verificações executadas constam em ANDROID_TESTING.md.

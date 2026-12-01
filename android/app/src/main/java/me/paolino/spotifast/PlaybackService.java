@@ -11,7 +11,12 @@ import android.os.*;
 public final class PlaybackService extends Service {
     static { System.loadLibrary("spotifast_android"); }
     static final String STREAM = "me.paolino.spotifast.STREAM";
-    private static native int startStream(String token, String track, String cacheDir);
+    private static native int startStream(String token, String track, String cacheDir, String deviceId);
+    private static native int changeTrack(String uri, boolean queue);
+    private static native String streamMetadata();
+    private String currentMetadata = "";
+    private String currentTitle = "";
+    private String lastRecorded = "";
     private static native int streamCommand(int command);
     private boolean streaming;
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -24,6 +29,25 @@ public final class PlaybackService extends Service {
                 finishPlayback();
                 message = state == 4 ? "Faixa concluída" : "Spotify não conseguiu reproduzir a faixa. Verifique a conta, a conexão e a disponibilidade.";
                 return;
+            }
+            String metadata = streamMetadata();
+            if (metadata != null && !metadata.isEmpty() && (!metadata.equals(currentMetadata) || (state == 2 && !metadata.equals(lastRecorded)))) {
+                try {
+                    org.json.JSONObject item = new org.json.JSONObject(metadata);
+                    currentMetadata = metadata;
+                    currentTitle = item.getString("name");
+                    session.setMetadata(new MediaMetadata.Builder()
+                            .putString(MediaMetadata.METADATA_KEY_TITLE, currentTitle)
+                            .putLong(MediaMetadata.METADATA_KEY_DURATION, item.getLong("duration")).build());
+                    if (state == 2 && !metadata.equals(lastRecorded)) {
+                        SharedPreferences prefs = getSharedPreferences("history", MODE_PRIVATE);
+                        org.json.JSONArray old = new org.json.JSONArray(prefs.getString("tracks", "[]"));
+                        org.json.JSONArray history = new org.json.JSONArray().put(item);
+                        for (int i = 0; i < old.length() && history.length() < 100; i++) history.put(old.get(i));
+                        prefs.edit().putString("tracks", history.toString()).apply();
+                        lastRecorded = metadata;
+                    }
+                } catch (org.json.JSONException ignored) { }
             }
             if (state != lastState) {
                 lastState = state;
@@ -69,6 +93,8 @@ public final class PlaybackService extends Service {
             @Override public void onPlay() { play(); }
             @Override public void onPause() { pause(false); }
             @Override public void onStop() { finishPlayback(); }
+            @Override public void onSkipToNext() { if (streaming) streamCommand(-6); }
+            @Override public void onSkipToPrevious() { if (streaming) streamCommand(-7); }
             @Override public void onSeekTo(long position) {
                 if (streaming) streamCommand((int)Math.min(Integer.MAX_VALUE, Math.max(0, position)));
                 else if (ready) player.seekTo(Math.max(0, position), MediaPlayer.SEEK_CLOSEST);
@@ -92,12 +118,13 @@ public final class PlaybackService extends Service {
             foreground = true;
             open(intent.getData());
         } else if (STREAM.equals(action)) {
+            if (streaming && changeTrack(intent.getStringExtra("track"), false) == 1) return START_NOT_STICKY;
             startForeground(ID, notification());
             foreground = true;
             resetPlayer();
             session.setActive(true);
             if (audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED &&
-                    startStream(intent.getStringExtra("token"), intent.getStringExtra("track"), getCacheDir().getAbsolutePath()) == 1) {
+                    startStream(intent.getStringExtra("token"), intent.getStringExtra("track"), getCacheDir().getAbsolutePath(), deviceId()) == 1) {
                 streaming = true;
                 lastState = 0;
                 pollStream.run();
@@ -110,6 +137,18 @@ public final class PlaybackService extends Service {
         else if (STOP.equals(action)) finishPlayback();
         return START_NOT_STICKY;
     }
+
+    private String deviceId() {
+        SharedPreferences settings = getSharedPreferences("connect", MODE_PRIVATE);
+        String value = settings.getString("device", null);
+        if (value == null) {
+            value = java.util.UUID.randomUUID().toString();
+            settings.edit().putString("device", value).apply();
+        }
+        return value;
+    }
+
+    boolean enqueue(String uri) { return streaming && changeTrack(uri, true) == 1; }
 
     private void open(Uri uri) {
         resetPlayer();
@@ -179,7 +218,7 @@ public final class PlaybackService extends Service {
         PendingIntent show = PendingIntent.getActivity(this, 0, new Intent(this, PlayerActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.ic_media_play)
-                .setContentTitle("Spotifast").setContentText(message).setContentIntent(show)
+                .setContentTitle(currentTitle.isEmpty() ? "Spotifast" : currentTitle).setContentText(message).setContentIntent(show)
                 .setOnlyAlertOnce(true).setVisibility(Notification.VISIBILITY_PUBLIC)
                 .addAction(new Notification.Action.Builder(playing ? android.R.drawable.ic_media_pause :
                         android.R.drawable.ic_media_play, playing ? "Pausar" : "Reproduzir", command(playing ? PAUSE : PLAY)).build())
@@ -191,13 +230,17 @@ public final class PlaybackService extends Service {
     private void update(int state) {
         session.setPlaybackState(new PlaybackState.Builder().setActions(PlaybackState.ACTION_PLAY |
                 PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_SEEK_TO |
-                PlaybackState.ACTION_STOP).setState(state, position(), playing() ? 1 : 0).build());
+                PlaybackState.ACTION_STOP | (streaming ? PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS : 0)).setState(state, position(), playing() ? 1 : 0).build());
         if (foreground) startForeground(ID, notification());
     }
 
     private void resetPlayer() {
         if (streaming) streamCommand(-3);
         streaming = false;
+        currentTitle = "";
+        currentMetadata = "";
+        lastRecorded = "";
+        session.setMetadata(null);
         handler.removeCallbacks(pollStream);
         ready = false;
         resume = false;
@@ -219,7 +262,7 @@ public final class PlaybackService extends Service {
     boolean ready() { return ready || streaming; }
     boolean playing() { return streaming ? streamCommand(-4) == 2 : ready && player.isPlaying(); }
     int position() { return streaming ? streamCommand(-5) : ready ? player.getCurrentPosition() : 0; }
-    String status() { return message; }
+    String status() { return currentTitle.isEmpty() ? message : currentTitle + " · " + message; }
     void toggle() { if (playing()) pause(false); else play(); }
 
     @Override public void onDestroy() {

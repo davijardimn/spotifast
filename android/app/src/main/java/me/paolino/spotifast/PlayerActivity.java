@@ -85,13 +85,13 @@ public final class PlayerActivity extends Activity {
             });
     }
 
-    private void browse(String query, boolean library) {
+    private void browse(String query, boolean library, String type) {
         request(() -> {
             Uri.Builder path = Uri.parse("https://api.spotify.com/v1/" + (library ? "me/tracks" : "search")).buildUpon()
                     .appendQueryParameter("limit", "10");
-            if (!library) path.appendQueryParameter("type", "track").appendQueryParameter("q", query);
+            if (!library) path.appendQueryParameter("type", type).appendQueryParameter("q", query);
             JSONObject response = account.read(path.build());
-            JSONArray items = (library ? response : response.getJSONObject("tracks")).getJSONArray("items");
+            JSONArray items = (library ? response : response.getJSONObject(type + "s")).getJSONArray("items");
             runOnUiThread(() -> {
                 if (isDestroyed()) return;
                 tracks.removeAllViews();
@@ -104,9 +104,15 @@ public final class PlayerActivity extends Activity {
                     JSONArray artists = item.optJSONArray("artists");
                     String artist = artists != null && artists.optJSONObject(0) != null ?
                             artists.optJSONObject(0).optString("name") : "";
-                    row.setText(item.optString("name") + " · " + artist);
+                    row.setText(artist.isEmpty() ? item.optString("name") : item.optString("name") + " · " + artist);
                     row.setAllCaps(false);
                     row.setOnClickListener(v -> playTrack(uri));
+                    if (uri.startsWith("spotify:track:")) {
+                        row.setOnLongClickListener(v -> {
+                            results.setText(playback != null && playback.enqueue(uri) ? "Enviada à fila" : "Inicie a reprodução Spotify primeiro");
+                            return true;
+                        });
+                    }
                     tracks.addView(row);
                 }
             });
@@ -194,13 +200,33 @@ public final class PlayerActivity extends Activity {
         query.setHint("Nome da faixa");
         query.setSingleLine();
         layout.addView(query);
-        button("Pesquisar faixas", v -> browse(query.getText().toString(), false));
-        button("Faixas curtidas", v -> browse("", true));
+        String[] kinds = {"track", "artist", "album", "playlist"};
+        Spinner category = new Spinner(this);
+        category.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, new String[]{"Faixas", "Artistas", "Álbuns", "Playlists"}));
+        layout.addView(category);
+        button("Pesquisar", v -> browse(query.getText().toString(), false, kinds[category.getSelectedItemPosition()]));
+        button("Histórico", v -> {
+            tracks.removeAllViews();
+            try {
+                JSONArray recent = new JSONArray(getSharedPreferences("history", MODE_PRIVATE).getString("tracks", "[]"));
+                results.setText(recent.length() == 0 ? "Histórico vazio" : "Histórico");
+                for (int i = 0; i < recent.length(); i++) {
+                    JSONObject item = recent.getJSONObject(i);
+                    Button row = new Button(this);
+                    row.setText(item.getString("name"));
+                    String uri = item.getString("uri");
+                    row.setOnClickListener(view -> playTrack(uri));
+                    tracks.addView(row);
+                }
+            } catch (JSONException error) { results.setText("Histórico indisponível"); }
+        });
+        button("Faixas curtidas", v -> browse("", true, "track"));
         layout = pages[2];
         button("Sair do Spotify", v -> request(() -> {
             startService(new Intent(this, PlaybackService.class).setAction(PlaybackService.STOP));
             streaming.logout();
             account.logout();
+            getSharedPreferences("history", MODE_PRIVATE).edit().clear().apply();
             return "Sessão encerrada";
         }));
         layout = container;
