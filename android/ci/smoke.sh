@@ -11,6 +11,9 @@ for _ in {1..15}; do
         adb shell pidof "$app"
         adb shell dumpsys activity services "$app" > service-state.txt
         grep PlaybackService service-state.txt
+        adb install -r tests/*-androidTest.apk
+        adb shell am instrument -w me.paolino.spotifast.test/androidx.test.runner.AndroidJUnitRunner | tee instrumentation.txt
+        grep -F 'OK (1 test)' instrumentation.txt
         exit 0
     fi
     sleep 1

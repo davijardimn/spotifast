@@ -20,8 +20,8 @@ public final class PlayerActivity extends Activity {
     static { System.loadLibrary("spotifast_android"); }
     private static native String presetNames();
     private static native void setPreset(int index);
-    private static native String canonicalLink(String text);
-    private static native String parseLyrics(String text);
+    static native String canonicalLink(String text);
+    static native String parseLyrics(String text);
     private static final int AUDIO = 1, LYRICS = 2;
     private PlaybackService playback;
     private boolean bound;
