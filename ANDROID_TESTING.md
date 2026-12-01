@@ -12,3 +12,9 @@
 | Regressão desktop | A execução de cargo test do desktop foi interrompida por pressão de disco. O host também carece de alsa.pc e libpipewire-0.3. A suíte desktop completa continua pendente |
 
 Para qualificar a distribuição, testar o consentimento e cancelamento de cada grant, reinício do processo e renovação, reprodução de uma faixa completa com o Spotify oficial ausente, permissão SAF revogada, troca de fones e rede, pausa por chamada, retorno da tela bloqueada e instalação em aparelho de páginas de 16 KiB. Nunca registrar tokens, códigos de autorização ou senhas nos relatórios.
+
+## M2
+
+A execução [46562233532](https://github.com/davijardimn/spotifast/actions/runs/46562233532) aprovou a compilação ARM64, Android Lint, 16 testes Rust e dois testes instrumentados no Android 35. Os testes instrumentados cobrem navegação sem conta, localização dos recursos locais nas configurações, JNI e reprodução local em segundo plano. Login, catálogo autenticado e streaming do Spotify ainda aguardam validação em aparelho com conta autorizada.
+
+O APK direto 0.2.0-dev usa a assinatura da M1 e preserva os dados ao instalar como atualização. O APK do GitHub Actions usa a assinatura de teste do runner.
