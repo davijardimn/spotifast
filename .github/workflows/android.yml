@@ -1,0 +1,47 @@
+name: Android ARM64
+on:
+  workflow_dispatch:
+  push:
+    branches: [android-port]
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Install SDK and NDK
+        run: |
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.3.13750724'
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> "$GITHUB_ENV"
+      - name: Verify Rust
+        run: |
+          rustup target add aarch64-linux-android
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path android/native/Cargo.toml -- --check
+          cargo test --manifest-path android/native/Cargo.toml --locked
+          cargo clippy --manifest-path android/native/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Assemble and lint
+        run: gradle -p android :app:assembleDebug :app:testDebugUnitTest :app:lintDebug --stacktrace
+      - name: Verify APK
+        run: |
+          apk=android/app/build/outputs/apk/debug/app-debug.apk
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/apksigner" verify --verbose "$apk"
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          unzip -p "$apk" lib/arm64-v8a/libspotifast_android.so > "$RUNNER_TEMP/player.so"
+          readelf -h "$RUNNER_TEMP/player.so" | grep AArch64
+          readelf -lW "$RUNNER_TEMP/player.so" | awk '/ LOAD / {n++; if ($NF != "0x4000") exit 1} END {if (!n) exit 1}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Spotifast-arm64-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
